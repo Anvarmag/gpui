@@ -400,8 +400,7 @@ async fn set_min_size_updates_and_clears_content_min_size(cx: &mut AsyncApp) {
         .unwrap();
     let content_min_size = |window: &Window| {
         let native = native_view(window).window().unwrap();
-        // SAFETY: `native` is this open window's `NSWindow` on the main thread.
-        let min = unsafe { native.contentMinSize() };
+        let min = native.contentMinSize();
         size(px(min.width as f32), px(min.height as f32))
     };
 
