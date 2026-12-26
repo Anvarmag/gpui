@@ -1,0 +1,1 @@
+gpui_platform_windows: Give background shell calls a COM apartment and wait until the shell has taken a link, file or folder over (`SEE_MASK_NOASYNC`), refuse shell targets with NUL characters, and report the real shell error code
