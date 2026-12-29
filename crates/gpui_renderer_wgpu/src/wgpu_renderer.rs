@@ -2252,12 +2252,15 @@ impl WgpuRendererCore {
         frame: &effect::Frame<'_>,
         depth_view: &wgpu::TextureView,
         group: &[&gpui::PlacedEffect],
+        depth: DepthUse,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<wgpu::RenderPass<'a>> {
         let (device, queue) = (&self.resources.device, &self.resources.queue);
         let runs = self.effects.run(device, queue, encoder, frame, group)?;
         let load = wgpu::LoadOp::Load;
-        let mut pass = begin_scene_pass(encoder, frame.view, depth_view, frame.size, load, queries);
+        let mut pass = begin_scene_pass(
+            encoder, frame.view, depth_view, frame.size, load, depth, queries,
+        );
         self.effects.finish(device, queue, &mut pass, frame, runs)?;
         Ok(pass)
     }
@@ -2839,12 +2842,12 @@ impl WgpuRendererCore {
                             let last = groups.pop().unwrap_or_default();
                             for group in groups {
                                 let pass = self.begin_scene_pass_with_effects(
-                                    encoder, &frame, depth_view, group, queries,
+                                    encoder, &frame, depth_view, group, depth, queries,
                                 )?;
                                 end_scene_pass(pass, queries);
                             }
                             pass = self.begin_scene_pass_with_effects(
-                                encoder, &frame, depth_view, last, queries,
+                                encoder, &frame, depth_view, last, depth, queries,
                             )?;
                             let whole = (0, 0, size.width.0 as u32, size.height.0 as u32);
                             let (x, y, w, h) = scissor.unwrap_or(whole);
