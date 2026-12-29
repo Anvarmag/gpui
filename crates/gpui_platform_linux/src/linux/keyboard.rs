@@ -706,6 +706,10 @@ pub(super) mod tests {
     }
 
     impl InputHandler for TextField {
+        fn text_length_utf16(&mut self, _: &mut Window, _: &mut App) -> Option<usize> {
+            Some(self.0.borrow().text.encode_utf16().count())
+        }
+
         fn selected_text_range(
             &mut self,
             _: bool,

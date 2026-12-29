@@ -1887,7 +1887,7 @@ impl WaylandWindowStatePtr {
     pub(super) fn update_ime_enabled(&self) {
         let client = {
             let state = self.state.borrow();
-            if !state.common.active {
+            if !state.common.active || !state.client.can_update_ime(self) {
                 return;
             }
             state.client.clone()
@@ -1904,7 +1904,7 @@ impl WaylandWindowStatePtr {
             .unwrap_or((false, None));
         let refocused = {
             let mut state = self.state.borrow_mut();
-            if !state.common.active {
+            if !state.common.active || !state.client.can_update_ime(self) {
                 return;
             }
             mem::replace(&mut state.ime_focus, focus) != focus
@@ -2865,6 +2865,9 @@ impl PlatformWindow for WaylandWindow {
         let client = {
             let mut state = self.borrow_mut();
             state.content_hint = content_hint(&configuration);
+            if !state.client.can_update_ime(&self.0) {
+                return;
+            }
             state.client.clone()
         };
         client.update_content_type();
@@ -2878,7 +2881,8 @@ impl PlatformWindow for WaylandWindow {
                     if state.common.active {
                         state.ime_focus = None;
                     }
-                    (state.common.active, state.client.clone())
+                    let active = state.common.active && state.client.can_update_ime(&self.0);
+                    (active, state.client.clone())
                 };
                 if active && client.ime_enabled() == Some(true) {
                     client.disable_ime();
@@ -3282,10 +3286,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let state = self.borrow();
-        if !state.common.active {
-            return;
+        if state.common.active && state.client.can_update_ime(&self.0) {
+            state.client.update_ime_position(bounds);
         }
-        state.client.update_ime_position(bounds);
     }
 
     fn play_system_bell(&self) {
