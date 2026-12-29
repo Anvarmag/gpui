@@ -448,7 +448,6 @@ pub(crate) struct X11ClientState {
     /// Whether the event loop is about to handle the events that didn't fit in a time slice.
     resumes_events: bool,
     input_order: InputOrder,
-    /// Whether a timer will look after the keys that the input method hasn't answered.
     times_input_order: bool,
 }
 
@@ -1358,8 +1357,6 @@ impl X11Client {
         }
     }
 
-    /// Goes on without an input method that hangs, and delivers the input that has waited long
-    /// enough. Returns whether there may be more events.
     fn check_input_method(&self) -> bool {
         let mut state = self.0.borrow_mut();
         let overdue = state.input_order.overdue(Instant::now());
@@ -1506,15 +1503,12 @@ impl X11Client {
             .detach();
     }
 
-    /// Sends the next keys to the window, and those that the input method hasn't answered. Keeps
-    /// the text of an unfinished composition there.
     fn disconnect_xim(&self) {
         let mut state = self.0.borrow_mut();
         state.ximc = None;
         let Some(xim_handler) = state.xim_handler.take() else {
             return;
         };
-        // The answers go to this window. Without it, a late one can't type a key again.
         if let Some(client_window) = xim_handler.client_window {
             state.xcb_connection.destroy_window(client_window).log_err();
         }
@@ -1615,6 +1609,8 @@ impl X11Client {
         state.composing = false;
         if let Some(xim_handler) = state.xim_handler.as_mut() {
             xim_handler.clear_preedit();
+            let window = xim_handler.window;
+            state.input_order.end_preedit(window);
         }
         if state.has_input_context()
             && let Some(mut ximc) = state.ximc.take()
@@ -3209,14 +3205,11 @@ impl X11Client {
                 self.handle_event(event);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
-                self.0.borrow_mut().input_order.consumed();
+                self.0.borrow_mut().input_order.committed(window);
                 self.xim_handle_commit(window, text);
             }
             XimCallbackEvent::XimPreeditEvent(window, text, caret) => {
-                // The text of a commit is taken out of the composition with another message.
-                if !text.is_empty() {
-                    self.0.borrow_mut().input_order.consumed();
-                }
+                self.0.borrow_mut().input_order.preedit(window, &text);
                 self.xim_handle_preedit(window, text, caret);
             }
             XimCallbackEvent::XimAnswerEvent => {

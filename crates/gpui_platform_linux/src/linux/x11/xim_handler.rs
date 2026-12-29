@@ -9,7 +9,6 @@ pub(crate) enum XimCallbackEvent {
     XimCommitEvent(xproto::Window, String),
     /// The server can make the next input context.
     XimReadyEvent,
-    /// The server has answered `XimHandler::ask`.
     XimAnswerEvent,
 }
 
@@ -79,7 +78,6 @@ impl XimHandler {
         }
     }
 
-    /// Asks the server something that it always answers. Its handshake ends with the same question.
     pub(super) fn ask<C: Client>(&self, client: &mut C) -> Result<(), ClientError> {
         client.get_im_values(self.im_id, &[AttributeName::QueryInputStyle])
     }

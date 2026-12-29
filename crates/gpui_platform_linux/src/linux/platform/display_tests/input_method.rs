@@ -16,8 +16,8 @@ use std::{
     ops::Range,
     rc::Rc,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -113,7 +113,6 @@ fn isolated_display_click_arrives_when_the_input_method_ends() {
             pause(cx, ANSWER_LIMIT / 10).await;
             assert!(clicks.try_recv().is_err());
             InputMethod::end();
-            // It never got as far as the last letters.
             let text = clicks.next().await.unwrap();
             assert!(text.ends_with('a'), "{text:?}");
         })
@@ -170,13 +169,12 @@ fn isolated_display_keys_arrive_once_when_the_input_method_hangs() {
                 assert_eq!(pressed.next().await.as_deref(), Some(key));
             }
             assert!(typed.elapsed() >= HANG_LIMIT);
-            // The next key doesn't wait again.
-            let typed = Instant::now();
+            answer_limit_for_tests(Duration::MAX);
             send_at_once(&["key", "c"]);
             assert_eq!(pressed.next().await.as_deref(), Some("c"));
-            assert!(typed.elapsed() < HANG_LIMIT);
+            assert_eq!(CONTEXTS.load(Ordering::SeqCst), contexts);
+            answer_limit_for_tests(ANSWER_LIMIT);
 
-            // It answers the first keys before it makes the next input context.
             InputMethod::hang(false);
             while CONTEXTS.load(Ordering::SeqCst) == contexts {
                 pause(cx, Duration::from_millis(10)).await;
@@ -255,7 +253,6 @@ fn isolated_display_letters_to_compose_are_not_typed_when_the_input_method_hangs
             field.compose(window, cx).await;
             press_keys(window, &["Return"], cx).await;
             field.wait_for(|text| text.committed == "1").await;
-            // The input method hasn't sent the letter back by then.
             pause(cx, 2 * ANSWER_LIMIT).await;
             let mut clicks = watch_clicks(window, &field, cx).await;
             let mut pressed = watch_keys(cx);
@@ -279,7 +276,6 @@ fn isolated_display_consumed_keys_are_not_typed_when_the_input_method_hangs() {
             let mut pressed = watch_keys(cx);
             press_keys(window, &["Return"], cx).await;
             field.wait_for(|text| text.committed == "1").await;
-            // It has sent text, but not the keys.
             InputMethod::hang(true);
             send_at_once(&["click", "1"]);
             assert_eq!(clicks.next().await.as_deref(), Some("1"));
@@ -288,7 +284,6 @@ fn isolated_display_consumed_keys_are_not_typed_when_the_input_method_hangs() {
     });
 }
 
-/// Runs a scenario with an empty field whose input method sends every key back.
 fn run_passing_keys_on(
     scenario: fn(WindowHandle<TextField>, Field, &mut AsyncApp) -> LocalBoxFuture<'_, ()>,
 ) {
@@ -312,12 +307,10 @@ fn run_passing_keys_on(
     });
 }
 
-/// Reports the keys that arrive in the window.
 fn watch_keys(cx: &mut AsyncApp) -> mpsc::UnboundedReceiver<String> {
     let (keys, pressed) = mpsc::unbounded();
     cx.update(|cx| {
         let observer = cx.observe_keystrokes(move |event, _, _| {
-            // The window hears of a modifier from the X server.
             if event.keystroke.key != "control" {
                 let _ = keys.unbounded_send(event.keystroke.key.clone());
             }
@@ -872,8 +865,6 @@ impl InputMethod {
         })
     }
 
-    /// Like Fcitx 5 with a plain layout, it sends every key back, after its
-    /// answers to other messages.
     fn start_passing_keys_on(received: Arc<AtomicUsize>) -> Self {
         Self::serve(Reply::PassOn(received))
     }
@@ -890,9 +881,11 @@ impl InputMethod {
         Self(Some(thread))
     }
 
-    /// It stops working, and later goes on with everything that has come in.
     fn hang(hangs: bool) {
-        HANGS.store(hangs, Ordering::SeqCst);
+        *HANGS.lock().unwrap() = hangs;
+        if !hangs {
+            RESUME.notify_all();
+        }
     }
 
     /// Hears of each reset from now on.
@@ -925,8 +918,8 @@ impl Drop for InputMethod {
 }
 
 static RESETS: Mutex<Option<mpsc::UnboundedSender<()>>> = Mutex::new(None);
-static HANGS: AtomicBool = AtomicBool::new(false);
-/// How many input contexts the input method has made.
+static HANGS: Mutex<bool> = Mutex::new(false);
+static RESUME: Condvar = Condvar::new();
 static CONTEXTS: AtomicUsize = AtomicUsize::new(0);
 const SELECTION: &[u8] = b"@server=gpui-test";
 const RETURN_KEY: u8 = 36;
@@ -1002,20 +995,12 @@ fn serve(started: std::sync::mpsc::Sender<()>, reply: Reply) -> anyhow::Result<(
     };
     let mut passed_on = Vec::new();
     loop {
-        let event = match connection.poll_for_event()? {
-            Some(event) => event,
-            None if passed_on.is_empty() => connection.wait_for_event()?,
-            None => {
-                std::thread::sleep(ANSWER_LIMIT / 4);
-                for (client, key) in passed_on.drain(..) {
-                    answer(client, &key)?;
-                }
-                continue;
-            }
-        };
-        while HANGS.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let event = connection.wait_for_event()?;
+        drop(
+            RESUME
+                .wait_while(HANGS.lock().unwrap(), |hangs| *hangs)
+                .unwrap(),
+        );
         let request = match event {
             Event::SelectionClear(_) => return Ok(()),
             Event::SelectionRequest(request) => {
@@ -1127,6 +1112,11 @@ fn serve(started: std::sync::mpsc::Sender<()>, reply: Reply) -> anyhow::Result<(
         };
         for reply in replies {
             answer(client, &reply)?;
+            if matches!(reply, Request::GetImValuesReply { .. }) {
+                for (window, key) in passed_on.drain(..) {
+                    answer(window, &key)?;
+                }
+            }
         }
     }
 }
