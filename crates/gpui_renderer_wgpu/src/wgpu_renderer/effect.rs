@@ -475,6 +475,12 @@ impl Effects {
             }
             Ok(())
         });
+        if result.is_ok() {
+            for run in &runs {
+                self.pool
+                    .save_filter(run.placed, &run.textures, PartialEq::eq);
+            }
+        }
         self.end_run(queue);
         result
     }
@@ -491,12 +497,6 @@ impl Effects {
                 &upload.data[upload.flushed..],
             );
             upload.flushed = upload.data.len();
-        }
-        if result.is_ok() {
-            for run in &runs {
-                self.pool
-                    .save_filter(run.placed, &run.textures, PartialEq::eq);
-            }
         }
         if self.pool.end_run() {
             self.clear_views();

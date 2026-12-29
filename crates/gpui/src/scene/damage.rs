@@ -489,7 +489,16 @@ impl FrameDamage {
         self.effect_environment = scene.effect_environment;
         let mut damage = self.advance(scene, atlas, target, buffer_count);
         let mut filters = Vec::new();
-        if self.target.is_some() && scene.has_effects() && scene.composite_groups().is_empty() {
+        const MAX_EFFECTS_TO_SCAN: usize = 16;
+        if self.target.is_some()
+            && scene.customs.len() <= MAX_EFFECTS_TO_SCAN
+            && scene.composite_groups().is_empty()
+            && scene
+                .customs
+                .iter()
+                .filter_map(PaintCustom::effect)
+                .any(|placed| placed.effect.filter_end().is_some())
+        {
             let mut start = 0;
             let mut below: Vec<(DamageRegion, u64, &crate::BackdropEffect)> = Vec::new();
             for batch in scene.batches() {
