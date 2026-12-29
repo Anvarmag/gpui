@@ -144,14 +144,21 @@ pub fn render_paint_graph(
     let height_i32 = i32::try_from(bounds.height())
         .ok()
         .context("color glyph is too large")?;
-    bounds
-        .x()
-        .checked_add(width_i32)
-        .context("color glyph is too large")?;
-    bounds
-        .y()
-        .checked_add(height_i32)
-        .context("color glyph is too large")?;
+    let limit = 4 * MAX_SIDE as i32;
+    let origins = -limit..=limit;
+    ensure!(
+        origins.contains(&bounds.x())
+            && origins.contains(&bounds.y())
+            && bounds
+                .x()
+                .checked_add(width_i32)
+                .is_some_and(|right| origins.contains(&right))
+            && bounds
+                .y()
+                .checked_add(height_i32)
+                .is_some_and(|bottom| origins.contains(&bottom)),
+        "color glyph is too large"
+    );
     let pixels = u64::from(bounds.width()) * u64::from(bounds.height());
     ensure!(
         bounds.width() <= MAX_SIDE && bounds.height() <= MAX_SIDE && pixels <= MAX_LAYER_PIXELS,
@@ -715,6 +722,22 @@ mod tests {
         assert_eq!(normalized_font_coords(variable, 0, []), [0]);
         assert!(normalized_font_coords(FONT, 0, [(*b"wght", 900.)]).is_empty());
         assert!(normalized_font_coords(b"no font", 0, []).is_empty());
+    }
+
+    #[test]
+    fn small_clip_boxes_far_from_the_origin_are_rejected() {
+        let glyph = FontRef::new(FONT).unwrap().charmap().map('L').unwrap();
+        let original = [100i16, 0, 500, 300].map(i16::to_be_bytes);
+        let offset = FONT
+            .windows(8)
+            .position(|bytes| bytes == original.as_flattened())
+            .unwrap();
+        for rect in [[20000i16, 0, 20010, 10], [0, -20010, 10, -20000]] {
+            let mut font = FONT.to_vec();
+            font[offset..offset + 8].copy_from_slice(rect.map(i16::to_be_bytes).as_flattened());
+            let result = render_paint_graph(&font, 0, &[], GpuiGlyphId(glyph.to_u32()), 1000.);
+            assert!(result.is_err(), "{rect:?}");
+        }
     }
 
     #[test]

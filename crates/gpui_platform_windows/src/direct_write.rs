@@ -100,6 +100,7 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
 }
 
 struct FontInfo {
+    paint_graphs: OnceLock<PaintGraphs>,
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
     face_info: FontFaceInfo,
@@ -116,6 +117,12 @@ struct FontInfo {
 }
 
 impl FontInfo {
+    fn paint_graphs(&self) -> PaintGraphs {
+        *self
+            .paint_graphs
+            .get_or_init(|| PaintGraphs::for_face(&self.font_face))
+    }
+
     fn glyph_for_char(&self, ch: char) -> Option<GlyphId> {
         let codepoint = ch as u32;
         let mut glyph_index = 0u16;
@@ -137,6 +144,7 @@ pub(crate) struct DirectWriteTextSystem {
 }
 
 struct DirectWriteComponents {
+    font_files: Mutex<FontDataCache<FontFileKey>>,
     locale: HSTRING,
     factory: IDWriteFactory5,
     in_memory_loader: IDWriteInMemoryFontFileLoader,
@@ -145,6 +153,20 @@ struct DirectWriteComponents {
     plain_text: PlainTextAnalyzer,
     system_ui_font_name: SharedString,
     system_subpixel_rendering: bool,
+}
+
+impl DirectWriteComponents {
+    fn font_data(&self, face: &IDWriteFontFace3) -> Option<FontData> {
+        let key = FontFileKey::for_face(face)?;
+        // SAFETY: The face remains live throughout the call.
+        let index = unsafe { face.GetIndex() };
+        if let Some(data) = self.font_files.lock().get(&key) {
+            return Some(FontData { data, index });
+        }
+        let bytes = key.read()?;
+        let data = self.font_files.lock().insert(key, bytes);
+        Some(FontData { data, index })
+    }
 }
 
 impl Drop for DirectWriteComponents {
@@ -161,7 +183,6 @@ struct DirectWriteState {
     system_font_collection: IDWriteFontCollection1,
     custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
-    font_files: FontDataCache<FontFileKey>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
     /// Segoe UI Emoji, looked up on first use. It has no `FontId` here: that would replace the id
@@ -209,6 +230,7 @@ impl DirectWriteTextSystem {
         let system_subpixel_rendering = get_system_subpixel_rendering();
         let system_ui_font_name = get_system_ui_font_name();
         let components = DirectWriteComponents {
+            font_files: Mutex::default(),
             locale,
             factory,
             in_memory_loader,
@@ -239,7 +261,6 @@ impl DirectWriteTextSystem {
                 system_font_collection,
                 custom_font_collection,
                 fonts: Vec::new(),
-                font_files: FontDataCache::default(),
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
                 emoji_font: OnceLock::new(),
@@ -287,15 +308,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 
     fn font_data(&self, font_id: FontId) -> Option<FontData> {
         let face = self.state.read().fonts.get(font_id.0)?.font_face.clone();
-        let key = FontFileKey::for_face(&face)?;
-        // SAFETY: The face remains live throughout the call.
-        let index = unsafe { face.GetIndex() };
-        if let Some(data) = self.state.read().font_files.get(&key) {
-            return Some(FontData { data, index });
-        }
-        let bytes = key.read()?;
-        let data = self.state.write().font_files.insert(key, bytes);
-        Some(FontData { data, index })
+        self.components.font_data(&face)
     }
 
     fn fallback_font(
@@ -515,6 +528,7 @@ impl DirectWriteState {
                 fallback_families: None,
                 fallbacks: None,
                 font_collection,
+                paint_graphs: OnceLock::new(),
                 tab_interval_em: OnceLock::new(),
                 simple_text_needs_no_typography: OnceLock::new(),
                 language_drops_features: OnceLock::new(),
@@ -558,6 +572,7 @@ impl DirectWriteState {
             fallback_families: None,
             fallbacks: None,
             font_collection,
+            paint_graphs: OnceLock::new(),
             tab_interval_em: OnceLock::new(),
             simple_text_needs_no_typography: OnceLock::new(),
             language_drops_features: OnceLock::new(),
@@ -875,6 +890,7 @@ impl DirectWriteState {
                     fallback_families,
                     fallbacks,
                     font_collection: collection.clone(),
+                    paint_graphs: OnceLock::new(),
                     tab_interval_em: OnceLock::new(),
                     simple_text_needs_no_typography: OnceLock::new(),
                     language_drops_features: OnceLock::new(),
@@ -1589,7 +1605,8 @@ impl DirectWriteState {
             return Ok(None);
         };
         // `render_paint_graph` draws the glyphs of a font with paint graphs, not DirectWrite.
-        if checked_em_size(params).is_none() || params.is_emoji && has_paint_graphs(&font.font_face)
+        if checked_em_size(params).is_none()
+            || params.is_emoji && font.paint_graphs() == PaintGraphs::Shared
         {
             return Ok(None);
         }
@@ -1661,10 +1678,18 @@ impl DirectWriteState {
         let glyph_id = params.glyph_id.0 as u16;
         let glyph_ids = [glyph_id];
         // `IDWriteFactory4::TranslateColorGlyphRun` rejects `COLR_PAINT_TREE` with `E_INVALIDARG`.
-        if let Some(Some((bounds, pixels))) = self.paint_graph(params).log_err() {
+        if let Some(Some((bounds, pixels))) = self.paint_graph(components, params).log_err() {
             return Ok(Some(ColorGlyph::Bitmap { bounds, pixels }));
         }
         self.with_glyph_run(params, &glyph_ids, |glyph_run, origin| {
+            let font = &self.fonts[params.font_id.0];
+            if font.paint_graphs() == PaintGraphs::Direct2D
+                && let Some(renderer) = colr_v1::renderer()
+                && let Some((bounds, pixels)) =
+                    renderer.render_glyph(&font.font_face, glyph_run, glyph_id, origin)?
+            {
+                return Ok(Some(ColorGlyph::Bitmap { bounds, pixels }));
+            }
             let color_runs = match unsafe {
                 components.factory.TranslateColorGlyphRun(
                     origin,
@@ -1738,20 +1763,21 @@ impl DirectWriteState {
     /// and columns around it. Returns `None` if it has no paint graph or nothing to see.
     fn paint_graph(
         &self,
+        components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Option<(Bounds<DevicePixels>, Vec<u8>)>> {
-        let font_face = &self.fonts[params.font_id.0].font_face;
-        if !has_paint_graphs(font_face) {
+        let font = &self.fonts[params.font_id.0];
+        if font.paint_graphs() != PaintGraphs::Shared {
             return Ok(None);
         }
-        let Some(file) = FontFileKey::for_face(font_face).and_then(|key| key.read()) else {
+        let font_face = &font.font_face;
+        let Some(FontData { data, index }) = components.font_data(font_face) else {
             return Ok(None);
         };
-        // SAFETY: the state owns `font_face`.
-        let index = unsafe { font_face.GetIndex() };
-        let coords = normalized_font_coords(&file, index, font_axis_values(font_face));
+        let file = data.as_ref().as_ref();
+        let coords = normalized_font_coords(file, index, font_axis_values(font_face));
         let em_size = params.font_size.as_f32() * params.scale_factor;
-        let image = render_paint_graph(&file, index, &coords, params.glyph_id, em_size)?;
+        let image = render_paint_graph(file, index, &coords, params.glyph_id, em_size)?;
         let Some(PaintGraphImage { bounds, mut rgba }) = image else {
             return Ok(None);
         };
@@ -1776,6 +1802,9 @@ impl DirectWriteState {
         if let Some(reader) = paint_reader
             && colr_v1::ColrV1Renderer::reader_has_paint_glyph(reader, glyph_id)
         {
+            return Ok(true);
+        }
+        if paint_reader.is_none() && self.paint_graph(components, params)?.is_some() {
             return Ok(true);
         }
         let glyph_ids = [glyph_id];
@@ -3891,10 +3920,9 @@ fn get_system_ui_font_name() -> SharedString {
 /// color bitmaps (`CBDT` and `sbix`: `PNG`, `JPEG`, `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
 fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
     let support = ColorGlyphSupport {
-        colr: if has_paint_graphs(font_face) {
-            ColrSupport::LayersAndPaintGraphs
-        } else {
-            ColrSupport::Layers
+        colr: match PaintGraphs::for_face(font_face) {
+            PaintGraphs::None => ColrSupport::Layers,
+            PaintGraphs::Shared | PaintGraphs::Direct2D => ColrSupport::LayersAndPaintGraphs,
         },
         bitmaps: ColorBitmapSupport::Drawn,
         svg: if svg_glyph::renderer().is_some() {
@@ -3906,10 +3934,25 @@ fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
     FontFaceInfo::from_tables(|tag| FontTable::new(font_face, tag), support)
 }
 
-/// Whether the face has `COLR` version 1 and the outlines that `render_paint_graph` reads.
-fn has_paint_graphs(font_face: &IDWriteFontFace3) -> bool {
-    FontTable::new(font_face, *b"COLR").is_some_and(|colr| colr.starts_with(&[0, 1]))
-        && FontTable::new(font_face, *b"glyf").is_some()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintGraphs {
+    None,
+    Shared,
+    Direct2D,
+}
+
+impl PaintGraphs {
+    fn for_face(face: &IDWriteFontFace3) -> Self {
+        if !FontTable::new(face, *b"COLR").is_some_and(|colr| colr.starts_with(&[0, 1])) {
+            Self::None
+        } else if FontTable::new(face, *b"glyf").is_some() {
+            Self::Shared
+        } else if colr_v1::renderer().is_some() {
+            Self::Direct2D
+        } else {
+            Self::None
+        }
+    }
 }
 
 /// Returns the values of the axes of a variable font, or nothing for other fonts.

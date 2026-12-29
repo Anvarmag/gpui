@@ -11,9 +11,8 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows_numerics::Vector2;
 
 use super::{
-    DirectWriteTextSystem, GlyphAnalysis, MAX_BITMAP_GLYPH_DIM, colr_v1,
+    DirectWriteTextSystem, GlyphAnalysis, MAX_BITMAP_GLYPH_DIM, PaintGraphs, colr_v1,
     d2d_color_glyph::{paint_bounds_from_rect, trim_transparent_bgra},
-    has_paint_graphs,
 };
 
 const COLOR_V1_FONT: &[u8] = include_bytes!("../../../gpui/test_fonts/GpuiTestColorV1.ttf");
@@ -323,7 +322,7 @@ fn emoji_keep_their_shape_in_bold_and_italic_text() -> Result<()> {
         let emoji = layout.runs.last().context("no emoji")?;
         let has_paint_graphs = {
             let state = fonts.state.read();
-            has_paint_graphs(&state.fonts[emoji.font_id.0].font_face)
+            state.fonts[emoji.font_id.0].paint_graphs() == PaintGraphs::Shared
         };
         let params = render_params(emoji.font_id, emoji.glyphs[0].id, 28.0, 1.0);
         let bounds = fonts.glyph_raster_bounds(&params)?;

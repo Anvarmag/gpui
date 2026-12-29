@@ -12,7 +12,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXTURE_ALIASED_1x1, DWRITE_TEXTURE_CLEARTYPE_3x1,
 };
 
-use super::{DirectWriteTextSystem, LINE_SCRATCH, has_paint_graphs};
+use super::{DirectWriteTextSystem, LINE_SCRATCH, PaintGraphs};
 
 fn lay_out(
     system: &DirectWriteTextSystem,
@@ -93,6 +93,17 @@ fn joined_bounds(
 /// number of glyphs. Each system has a copy of the font in memory, so the font cache of Windows
 /// can't give one the pictures of the other.
 fn compare(family: &'static str, font_file: &[u8], font_size: f32, text: &str) -> Result<usize> {
+    let (runs, drawn) = compare_pictures(family, font_file, font_size, text)?;
+    assert!(runs > 0 && runs < drawn, "{runs} runs for {drawn} glyphs");
+    Ok(drawn)
+}
+
+fn compare_pictures(
+    family: &'static str,
+    font_file: &[u8],
+    font_size: f32,
+    text: &str,
+) -> Result<(usize, usize)> {
     let line = |system: &DirectWriteTextSystem| -> Result<Vec<RenderGlyphParams>> {
         system.add_fonts(vec![Cow::Owned(font_file.to_vec())])?;
         let font_id = system.font_id(&font(family))?;
@@ -118,9 +129,7 @@ fn compare(family: &'static str, font_file: &[u8], font_size: f32, text: &str) -
         let expected = draw(&alone, params_alone)?;
         assert_eq!(draw(&batched, params)?, expected, "{family} {params:?}");
     }
-    let drawn = line.len();
-    assert!(runs > 0 && runs < drawn, "{runs} runs for {drawn} glyphs");
-    Ok(drawn)
+    Ok((runs, line.len()))
 }
 
 fn windows_font(file: &str) -> Result<Vec<u8>> {
@@ -160,8 +169,14 @@ fn every_emoji_looks_the_same_alone_and_in_a_batch() -> Result<()> {
         emoji.extend([symbol, '\u{fe0f}']);
     }
     emoji.push_str("👍🏻👍🏽👍🏿👨‍👩‍👧‍👦👩🏽‍🚀🧑‍🤝‍🧑🏳️‍🌈🏴‍☠️❤️‍🔥👁️‍🗨️🐻‍❄️");
+    let stock = windows_font("seguiemj.ttf")?;
     let segoe = emoji_font_with_layers()?;
     for font_size in [14.0, 21.0, 33.7, 60.0] {
+        let (_, stock_drawn) = compare_pictures("Segoe UI Emoji", &stock, font_size, &emoji)?;
+        assert!(
+            stock_drawn > 1000,
+            "only {stock_drawn} stock emoji were drawn"
+        );
         let drawn = compare("Segoe UI Emoji", &segoe, font_size, &emoji)?;
         assert!(drawn > 1000, "only {drawn} emoji were drawn");
     }
@@ -289,7 +304,7 @@ fn emoji_with_paint_graphs_get_no_batch() -> Result<()> {
     system.add_fonts(vec![Cow::Owned(windows_font("seguiemj.ttf")?)])?;
     let font_id = system.font_id(&font("Segoe UI Emoji"))?;
     // Before Windows 11, the font has only flat layers.
-    if has_paint_graphs(&system.state.read().fonts[font_id.0].font_face) {
+    if system.state.read().fonts[font_id.0].paint_graphs() == PaintGraphs::Shared {
         for params in requests(&lay_out(&system, font_id, 28.0, "➖📏🗼🍕"), 1.0) {
             assert_eq!(batch_bounds(&system, &params)?, None);
         }
