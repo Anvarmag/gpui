@@ -223,8 +223,6 @@ fn isolated_display_first_key_can_be_a_dead_key() {
     let state = display.client.0.0.clone();
     assert!(state.borrow().compose_state.is_none());
 
-    // The test window normally consumes every key. Let the dead key compose
-    // instead of treating it as a shortcut.
     window
         .window
         .on_input(Box::new(|_| gpui::DispatchEventResult {
