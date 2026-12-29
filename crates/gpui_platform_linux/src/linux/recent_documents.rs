@@ -249,7 +249,17 @@ fn is_xml_char(ch: char) -> bool {
 }
 
 fn unescape_xml_attr(value: &str) -> String {
+    decode_xml_attr(value).text
+}
+
+struct DecodedXmlAttr {
+    text: String,
+    has_invalid_char_ref: bool,
+}
+
+fn decode_xml_attr(value: &str) -> DecodedXmlAttr {
     let mut unescaped = String::with_capacity(value.len());
+    let mut has_invalid_char_ref = false;
     let mut rest = value;
     while let Some(amp) = rest.find('&') {
         unescaped.push_str(&rest[..amp]);
@@ -284,6 +294,7 @@ fn unescape_xml_attr(value: &str) -> String {
                 if let Some(ch) = decoded {
                     unescaped.push(ch);
                 } else {
+                    has_invalid_char_ref |= entity.starts_with('#');
                     unescaped.push('&');
                     unescaped.push_str(entity);
                     unescaped.push(';');
@@ -293,7 +304,10 @@ fn unescape_xml_attr(value: &str) -> String {
         rest = &after_amp[semi + 1..];
     }
     unescaped.push_str(rest);
-    unescaped
+    DecodedXmlAttr {
+        text: unescaped,
+        has_invalid_char_ref,
+    }
 }
 
 fn format_rfc3339_utc(time: SystemTime) -> String {
@@ -417,8 +431,10 @@ fn update_xbel(
             (close_end, Some(bm_open_end..close_start))
         };
 
-        let is_same_file = get_attr(open_tag, "href")
-            .is_some_and(|href| is_uri_of(&unescape_xml_attr(href), path));
+        let is_same_file = get_attr(open_tag, "href").is_some_and(|href| {
+            let href = decode_xml_attr(href);
+            !href.has_invalid_char_ref && is_uri_of(&href.text, path)
+        });
         if is_same_file {
             let updated_bookmark = match body_range {
                 Some(range) => update_bookmark_element(
@@ -1312,6 +1328,24 @@ mod tests {
             let contents = record("/home/alice/report 1.pdf");
             assert_eq!(contents.matches("<bookmark ").count(), 2);
         }
+    }
+
+    #[test]
+    fn invalid_character_reference_does_not_turn_into_a_uri_fragment() {
+        let dir = TestDir::new("invalid-ref");
+        let xbel = dir.path().join("recently-used.xbel");
+        let original = r#"<bookmark href="file:///tmp/report&#0;"/>"#;
+        fs::write(&xbel, format!("<xbel>{original}</xbel>")).unwrap();
+
+        let now = "2026-12-29T06:00:00Z";
+        for path in ["/tmp/report&", "/tmp/report"] {
+            record_in(Path::new(path), "Telegram", "'telegram %u'", now, &xbel).unwrap();
+        }
+
+        let contents = fs::read_to_string(&xbel).unwrap();
+        assert!(contents.contains(original));
+        assert!(contents.contains(r#"href="file:///tmp/report&amp;""#));
+        assert!(contents.contains(r#"href="file:///tmp/report""#));
     }
 
     #[test]
