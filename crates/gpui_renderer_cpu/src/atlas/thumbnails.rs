@@ -652,8 +652,9 @@ mod tests {
     }
 
     #[test]
-    fn release_spare_textures_clears_and_shrinks_thumbnails() -> Result<()> {
-        let atlas = CpuAtlas::default();
+    fn only_renderer_memory_release_clears_and_shrinks_live_thumbnails() -> Result<()> {
+        let mut renderer = crate::CpuRenderer::default();
+        let atlas = renderer.sprite_atlas().clone();
         let photos = photos(&atlas, 4)?;
         let texture = photos[0].texture_id;
         let sources = atlas.texture_bytes(texture);
@@ -671,6 +672,10 @@ mod tests {
         assert_eq!(atlas.texture_bytes(texture), sources + 4 * 120 * 90 * 4);
 
         atlas.release_spare_textures();
+        assert_eq!(scaled_pixels(&atlas), 4 * 120 * 90);
+        assert_eq!(atlas.texture_bytes(texture), sources + 4 * 120 * 90 * 4);
+
+        renderer.release_memory();
         assert_eq!(scaled_pixels(&atlas), 0);
         assert_eq!(atlas.texture_bytes(texture), sources);
         assert_eq!(

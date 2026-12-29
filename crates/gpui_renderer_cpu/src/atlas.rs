@@ -309,6 +309,12 @@ impl<'a> Tiles<'a> {
 }
 
 impl CpuAtlas {
+    pub(crate) fn release_memory(&self) {
+        let mut state = self.state.borrow_mut();
+        state.release_spare_textures();
+        state.backend.thumbnails.clear_and_shrink();
+    }
+
     #[cfg(gpui_frame_damage)]
     /// Takes the tiles that were written or removed since the last frame.
     pub(crate) fn take_changes(&self) -> AtlasChanges {
@@ -485,7 +491,6 @@ impl AtlasBackend for Textures {
 
     fn release_spare_textures(&mut self) {
         self.spare_polychrome.clear_and_shrink();
-        self.thumbnails.clear_and_shrink();
     }
 }
 

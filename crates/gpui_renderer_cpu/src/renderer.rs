@@ -80,7 +80,7 @@ impl CpuRenderer {
         self.forget();
         self.damage = FrameDamage::default();
         self.workers = Workers::default();
-        gpui::PlatformAtlas::release_spare_textures(&*self.atlas);
+        self.atlas.release_memory();
     }
 
     /// Whether the last frame looks like `scene`, so that drawing it would change nothing.
