@@ -1,1 +1,2 @@
-gpui_renderer_wgpu: A frame drawn whole no longer clears the depth buffer again after each backdrop effect; the next pass loads it.
+gpui_renderer_wgpu: Reuse depth between backdrop effects when redrawing
+a whole window on platforms other than Android.

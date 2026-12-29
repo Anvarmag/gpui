@@ -890,8 +890,8 @@ mod tests {
     fn loading_depth_after_effects_matches_clearing_it() -> Result<()> {
         let mut renderer = renderer(128, 128)?;
         let mut reference = renderer_for_reference()?;
-        let tiles = [&renderer, &reference]
-            .map(|renderer| insert_image(renderer, 1, [40, 90, 200, 255]));
+        let tiles =
+            [&renderer, &reference].map(|renderer| insert_image(renderer, 1, [40, 90, 200, 255]));
         let [tile, reference_tile] = tiles;
         let (tile, reference_tile) = (tile?, reference_tile?);
         assert_eq!(tile, reference_tile);

@@ -2571,7 +2571,8 @@ impl WgpuRendererCore {
                     .quads
                     .partition_point(|quad| quad.order <= custom.order)
             });
-        let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
+        let first_effect_end = effect_quads.next();
+        let mut painted = first_effect_end.unwrap_or(scene.quads.len());
 
         let compacted = self.instance_scratch.active;
         let is_partial = parts.iter().all(Option::is_some);
@@ -2604,8 +2605,7 @@ impl WgpuRendererCore {
             // An effect ends the pass. The next one loads the depth instead of clearing it: all
             // that is in it is from opaque quads below what is still to be drawn. Tile-based GPUs
             // would have to store it in memory for that, so they clear it.
-            let loads_after_effects = !cfg!(target_os = "android")
-                && scene.customs.iter().any(|custom| runs_effect(custom));
+            let loads_after_effects = !cfg!(target_os = "android") && first_effect_end.is_some();
             let keeps_depth = self.keeps_depth && (is_partial || loads_after_effects);
             let mut depth = if keeps_depth {
                 DepthUse::Keep {
@@ -4697,7 +4697,6 @@ impl DepthUse {
     }
 }
 
-/// Starts a render pass of the scene, with a depth buffer that is all zero.
 fn begin_scene_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     frame_view: &wgpu::TextureView,
