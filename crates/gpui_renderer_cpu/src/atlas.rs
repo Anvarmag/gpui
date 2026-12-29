@@ -334,8 +334,8 @@ impl CpuAtlas {
         draw(Tiles(&state.backend))
     }
 
-    #[cfg(test)]
-    pub(crate) fn spare_bytes(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spare_bytes(&self) -> usize {
         self.state.borrow().backend.spare_polychrome.total_bytes()
     }
 }

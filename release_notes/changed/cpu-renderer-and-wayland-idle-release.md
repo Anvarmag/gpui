@@ -1,1 +1,1 @@
-gpui_renderer_cpu, gpui_platform_linux: Release CPU renderer worker threads, painter caches, frame damage state, and excess idle Wayland `wl_shm` buffers when a visible window goes idle, while keeping live scaled thumbnails and the presented surface buffer intact.
+gpui_renderer_cpu, gpui_platform_linux: Idle Linux windows release CPU rendering workers, painter caches and spare Wayland buffers while keeping live thumbnails and incremental redraws.

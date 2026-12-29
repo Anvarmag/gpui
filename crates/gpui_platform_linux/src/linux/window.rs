@@ -459,6 +459,7 @@ mod tests {
             gpui::size(gpui::DevicePixels(32), gpui::DevicePixels(32)),
             false,
         );
+        let atlas = renderer.prepare_cpu_spare();
         let state = Rc::new(std::cell::RefCell::new(WindowState::new(
             Some(renderer),
             WindowVisibility::Visible,
@@ -489,6 +490,9 @@ mod tests {
 
         let mut state = state.borrow_mut();
         assert!(!state.idle_buffer_release.is_armed());
+        assert_eq!(atlas.spare_bytes(), 0);
+        assert!(state.renderer.as_ref().unwrap().shows(&scene));
+        state.release_buffers();
         assert!(!state.renderer.as_ref().unwrap().shows(&scene));
         assert_eq!(
             state

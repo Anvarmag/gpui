@@ -356,6 +356,11 @@ impl CpuSurface for WaylandCpuSurface {
             keep
         });
         self.presented = presented;
+        if new_index < old_index
+            && let Some(backend) = self.surface.backend().upgrade()
+        {
+            backend.flush().ok();
+        }
     }
 
     fn configure(&mut self, size: Size<DevicePixels>, transparent: bool) {
@@ -902,8 +907,6 @@ mod tests {
         const ONE_FRAME_BYTES: usize = (WIDTH as usize) * (HEIGHT as usize) * size_of::<u32>();
         window.configure(WIDTH, HEIGHT, false);
 
-        // Draw 3 frames while the compositor holds each previous buffer so all MAX_BUFFERS (3)
-        // wl_shm buffers are allocated.
         let frame1 = [(10, 10, gpui::red())];
         let frame2 = [(30, 20, gpui::green())];
         let frame3 = [(50, 30, gpui::blue())];
@@ -919,8 +922,6 @@ mod tests {
         );
 
         let ids = window.surface.buffer_ids();
-        // Compositor finishes reading the two older unpresented buffers while still holding the
-        // currently presented buffer (slot 2).
         window.release(&client, 0);
         window.release(&client, 1);
 
@@ -929,8 +930,6 @@ mod tests {
             this.renderer.release_idle_buffers();
         });
 
-        // Only the 1 presented buffer remains (saving 2 full 1920×1080 frames = 16,588,800 B active
-        // / 24,883,200 B mapped capacity).
         assert_eq!(window.surface.buffer_count(), 1);
         assert_eq!(window.surface.presented, Some(0));
         assert!(window.surface.is_intact());
@@ -958,16 +957,11 @@ mod tests {
                 .is_empty()
         );
 
-        // Drawing while the compositor still holds the kept presented buffer cleanly allocates a
-        // fresh buffer and produces pixel-identical output without stale partial-damage corruption.
         let frame4 = [(70, 40, gpui::yellow())];
         assert!(window.draw(&frame4));
         assert_eq!(window.surface.buffer_count(), 2);
         assert_eq!(window.surface.presented, Some(1));
 
-        // If the compositor releases both buffers and we go idle again, only the newly presented
-        // buffer is kept (even though it is already available) and the next draw reuses it without
-        // allocating a second buffer.
         window.release(&client, 0);
         window.release(&client, 1);
         let kept_after_second_idle = window.surface.buffer_ids()[1];
@@ -999,8 +993,6 @@ mod tests {
         assert_eq!(window.surface.presented, Some(2));
         let ids = window.surface.buffer_ids();
 
-        // Only slot 0 is released; slot 1 (unpresented) and slot 2 (presented) are still held by
-        // the compositor.
         window.release(&client, 0);
 
         window.leaves_busy_buffers_alone(|this| {
@@ -1022,8 +1014,6 @@ mod tests {
         assert!(client.requests(ids[1].0, REQ_DESTROY_OPCODE).is_empty());
         assert!(client.requests(ids[2].0, REQ_DESTROY_OPCODE).is_empty());
 
-        // When the compositor releases the previously busy unpresented buffer (now at slot 0),
-        // the next draw reuses it and produces exact output.
         window.release(&client, 0);
         assert!(window.draw(&[(60, 30, gpui::yellow())]));
         assert_eq!(window.surface.buffer_count(), 2);

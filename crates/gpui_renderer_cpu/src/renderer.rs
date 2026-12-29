@@ -75,17 +75,12 @@ impl CpuRenderer {
         }
     }
 
-    /// Releases scratch buffers, helper threads, and idle atlas spares until the next draw,
-    /// keeping live scaled thumbnails warm while the window stays visible.
     pub fn release_idle_buffers(&mut self) {
-        self.forget();
-        self.damage = FrameDamage::default();
         self.workers = Workers::default();
         gpui::PlatformAtlas::release_spare_textures(&*self.atlas);
     }
 
-    /// Releases scratch buffers, helper threads, idle atlas spares, and scaled thumbnails until
-    /// the next draw.
+    /// Releases scratch buffers, helper threads, and idle atlas spares until the next draw.
     pub fn release_memory(&mut self) {
         self.forget();
         self.damage = FrameDamage::default();
@@ -1706,7 +1701,28 @@ mod tests {
     }
 
     #[test]
-    fn release_idle_buffers_drops_workers_shown_and_spares_while_keeping_live_thumbnails()
+    fn idle_release_preserves_unchanged_frames_and_partial_damage() {
+        let mut renderer = CpuRenderer::default();
+        let mut pixels = vec![0; SIDE * SIDE];
+        let frame = |x| scene([quad(square(x, 2.0, 2.0), gpui::black())]);
+        let first = frame(2.0);
+        renderer.draw(&first, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert!(renderer.shows(&first));
+
+        renderer.release_idle_buffers();
+        assert!(renderer.shows(&first));
+        let next = frame(3.0);
+        assert!(!renderer.shows(&next));
+        let changed = renderer.draw(&next, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].right < SIDE as i32 && changed[0].bottom < SIDE as i32);
+        let mut expected = vec![0; SIDE * SIDE];
+        CpuRenderer::default().draw(&next, Canvas::new(&mut expected, SIDE, SIDE), 1);
+        assert_eq!(pixels, expected);
+    }
+
+    #[test]
+    fn release_idle_buffers_drops_workers_and_spares_while_keeping_frame_and_thumbnails()
     -> Result<()> {
         let mut renderer = CpuRenderer::default();
         let source = size(DevicePixels(640), DevicePixels(480));
@@ -1721,8 +1737,6 @@ mod tests {
             .context("the atlas has no tile")?;
         let source_bytes = renderer.sprite_atlas().texture_bytes(tile.texture_id);
 
-        // 800 × 600 = 480,000 pixels exceeds `LARGE` (300,000), spawning helper worker threads
-        // and caching a scaled thumbnail copy on the second draw.
         let width = 800usize;
         let height = 600usize;
         let bounds = Bounds::new(
@@ -1764,18 +1778,23 @@ mod tests {
         assert_eq!(renderer.sprite_atlas().spare_bytes(), 16 * 1024 * 1024);
 
         renderer.release_idle_buffers();
-        assert!(!renderer.shows(&scene));
+        assert!(renderer.shows(&scene));
         #[cfg(gpui_frame_damage)]
-        assert!(renderer.shown.is_none());
+        assert!(renderer.shown.is_some());
         assert_eq!(renderer.workers.len(), 1);
         assert_eq!(renderer.sprite_atlas().spare_bytes(), 0);
-        // Live scaled thumbnails remain warm while the window stays visible (#2811).
         assert_eq!(
             renderer.sprite_atlas().texture_bytes(tile.texture_id),
             source_bytes + cached_bytes
         );
 
-        // Next draw after idle repaints the full canvas cleanly and matches a fresh frame.
+        let unchanged = renderer.draw(&scene, Canvas::new(&mut pixels, width, height), 1);
+        assert!(unchanged.is_empty());
+        assert_eq!(renderer.workers.len(), 1);
+        renderer.forget();
+        assert!(!renderer.shows(&scene));
+        #[cfg(gpui_frame_damage)]
+        assert!(renderer.shown.is_none());
         let mut recovered = vec![0xdead_beefu32; width * height];
         let regions = renderer.draw(&scene, Canvas::new(&mut recovered, width, height), 1);
         assert_eq!(
@@ -1791,7 +1810,6 @@ mod tests {
         assert!(renderer.shows(&scene));
         assert_eq!(renderer.workers.len(), expected_threads);
 
-        // Hidden-window release_memory still frees live scaled thumbnails as well.
         renderer.release_memory();
         assert_eq!(
             renderer.sprite_atlas().texture_bytes(tile.texture_id),

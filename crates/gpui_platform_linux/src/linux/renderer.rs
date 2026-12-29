@@ -117,7 +117,6 @@ pub(crate) trait CpuSurface {
     /// Gives the memory back. The next frame allocates it again.
     fn release_memory(&mut self);
 
-    /// Drops excess buffers that are not needed while a visible window is idle.
     fn release_idle_buffers(&mut self);
 
     /// Forgets what the memory shows, because the next frame has another size or transparency.
@@ -263,6 +262,28 @@ impl<S: CpuSurface> Renderer<S> {
         };
         window.configure(size, transparent);
         Ok(Self::Cpu(window))
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare_cpu_spare(&self) -> Rc<gpui_renderer_cpu::CpuAtlas> {
+        let Self::Cpu(window) = self else {
+            panic!("expected a CPU window");
+        };
+        let atlas = window.renderer.sprite_atlas().clone();
+        let key = gpui::AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(1),
+            frame_index: 0,
+        });
+        let size = gpui::size(DevicePixels(1024), DevicePixels(1));
+        atlas
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((size, vec![255; 1024 * 4].into())))
+            })
+            .unwrap()
+            .unwrap();
+        atlas.remove(&key);
+        assert_eq!(atlas.spare_bytes(), 1024 * 4);
+        atlas
     }
 
     #[cfg(test)]
@@ -576,6 +597,7 @@ mod tests {
             transparent: false,
         });
         window.update_drawable_size(gpui::size(DevicePixels(16), DevicePixels(16)));
+        let atlas = window.prepare_cpu_spare();
         let mut empty = Scene::default();
         empty.finish();
         assert_eq!(window.draw(&empty), RenderOutcome::Presented);
@@ -583,6 +605,9 @@ mod tests {
 
         window.release_idle_buffers();
         assert_eq!(window.cpu_surface().unwrap().idle_releases, 1);
+        assert_eq!(atlas.spare_bytes(), 0);
+        assert!(window.shows(&empty));
+        window.update_transparency(true);
         assert!(!window.shows(&empty));
 
         assert_eq!(window.draw(&empty), RenderOutcome::Presented);
