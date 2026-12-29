@@ -50,10 +50,11 @@ impl From<SharedString> for ImageSource {
 impl ImageSource {
     fn from_string(s: impl AsRef<str> + Into<SharedString>) -> Self {
         let text = s.as_ref();
-        let is_windows_drive_path = matches!(
-            text.as_bytes(),
-            [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
-        );
+        let is_windows_drive_path = match text.as_bytes() {
+            [_, b':', b'/', b'/', ..] => false,
+            [drive, b':', b'\\' | b'/', ..] => drive.is_ascii_alphabetic(),
+            _ => false,
+        };
         if !is_windows_drive_path && text.contains(':') && url::Url::parse(text).is_ok() {
             Self::from(SharedUri::from(s))
         } else {
@@ -253,6 +254,7 @@ mod tests {
             ("assets/theme/backgrounds/wallpaper.png", false),
             ("assets/theme/backgrounds/a:b.png", false),
             ("https://example.com/backgrounds/wallpaper.png", true),
+            ("x://example.com/backgrounds/wallpaper.png", true),
         ] {
             let name = SharedString::new(text);
             let source = ImageSource::from(name.clone());
@@ -280,5 +282,4 @@ mod tests {
             ImageSource::Resource(Resource::Uri(_))
         ));
     }
-
 }
