@@ -603,7 +603,7 @@ fn build_notification(
     NotifyArguments {
         app_name: app_identity
             .and_then(|identity| set(&identity.name))
-            .or_else(|| executable_name().map(|name| dbus_string(&name)))
+            .or_else(executable_name)
             .unwrap_or_default(),
         desktop_entry: app_identity.and_then(|identity| set(&identity.identifier)),
         summary: dbus_string(&notification.title),
@@ -1512,5 +1512,4 @@ mod tests {
         assert_eq!(built.app_name, "App Name");
         assert_eq!(built.desktop_entry.as_deref(), Some("app id"));
     }
-
 }
