@@ -286,7 +286,15 @@ impl ResidentTotals {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IdleCompaction {
+    Ready,
+    RedrawPending,
+    Redrawn,
+}
+
 pub(super) struct WindowImageAtlasCache {
+    compaction: IdleCompaction,
     frame_counter: u64,
     svg_requests: FxHashMap<ImageId, SvgRasterRequest>,
     max_inactive_bytes: usize,
@@ -300,6 +308,7 @@ pub(super) struct WindowImageAtlasCache {
 impl WindowImageAtlasCache {
     pub(super) fn new(max_inactive_bytes: usize) -> Self {
         Self {
+            compaction: IdleCompaction::Ready,
             frame_counter: 0,
             svg_requests: FxHashMap::default(),
             max_inactive_bytes,
@@ -1194,6 +1203,7 @@ impl Window {
             self.glyph_cache.invalidate_hot_cache();
         }
         if removed_images || removed_glyphs || self.paints_any_texture(reclaimed) {
+            self.image_atlas_cache.compaction = IdleCompaction::RedrawPending;
             self.refresh_glyphs();
         }
     }
@@ -1276,6 +1286,10 @@ impl Window {
     }
 
     pub(super) fn schedule_idle_atlas_eviction(&mut self, cx: &App) {
+        self.image_atlas_cache.compaction = match self.image_atlas_cache.compaction {
+            IdleCompaction::RedrawPending => IdleCompaction::Redrawn,
+            IdleCompaction::Redrawn | IdleCompaction::Ready => IdleCompaction::Ready,
+        };
         if self.idle_atlas_eviction.is_some()
             || (self.image_atlas_cache.resident_tiles.is_empty()
                 && !self.glyph_cache.has_evictable_sprites())
@@ -1304,7 +1318,10 @@ impl Window {
                     window.finish_image_atlas_frame(cx);
                     window.image_atlas_cache.max_inactive_bytes = budget;
                     window.evict_unused_sprites(SpriteEvictionMode::Idle, cx);
-                    window.reclaim_sparse_packed_pages(cx);
+                    match window.image_atlas_cache.compaction {
+                        IdleCompaction::Ready => window.reclaim_sparse_packed_pages(cx),
+                        IdleCompaction::RedrawPending | IdleCompaction::Redrawn => {}
+                    }
                     window.sprite_atlas.trim_tile_index();
                     window.sprite_atlas.release_spare_textures();
                     false
@@ -4952,5 +4969,71 @@ mod tests {
         );
 
         test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn idle_compaction_does_not_loop_on_clipped_svgs(cx: &mut TestAppContext) {
+        struct Icons;
+
+        impl Render for Icons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |_, _, _| (),
+                    |_, _, window, cx| {
+                        let side = px(120. / window.scale_factor());
+                        for i in 0..17 {
+                            let icon = format!(
+                                r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="{}" height="32"/></svg>"#,
+                                i + 1
+                            );
+                            let x = if i % 16 == 0 { px(0.) } else { px(-500.) };
+                            window
+                                .paint_svg(
+                                    Bounds::new(point(x, px(0.)), size(side, side)),
+                                    "icon.svg".into(),
+                                    Some(icon.as_bytes()),
+                                    crate::TransformationMatrix::unit(),
+                                    crate::white(),
+                                    cx,
+                                )
+                                .unwrap();
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let atlas = Rc::new(PackedPageTestAtlas::default());
+        let (_, ref mut cx) = cx.add_window_view(|window, _| {
+            window.sprite_atlas = atlas.clone();
+            Icons
+        });
+        let cx: &mut crate::VisualTestContext = cx;
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            atlas.live_packed_pages(crate::AtlasTextureKind::Monochrome),
+            2
+        );
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.scene.monochrome_sprites.len()),
+            2
+        );
+        cx.advance_clock(Duration::from_secs(4));
+        assert!(cx.update(|window, _| window.invalidator.is_dirty()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, _| window.invalidator.is_dirty()));
+        cx.advance_clock(Duration::from_secs(4));
+        assert!(
+            !cx.update(|window, _| window.invalidator.is_dirty()),
+            "compaction scheduled a second redraw"
+        );
+        assert_eq!(
+            atlas.live_tile_count(crate::AtlasTextureKind::Monochrome),
+            2
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.advance_clock(Duration::from_secs(4));
+        assert!(cx.update(|window, _| window.invalidator.is_dirty()));
     }
 }
