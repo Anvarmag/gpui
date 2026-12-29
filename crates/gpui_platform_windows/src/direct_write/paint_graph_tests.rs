@@ -3,14 +3,17 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    DevicePixels, Font, FontRun, GlyphId, PlatformTextSystem as _, RenderGlyphParams, point, px,
+    DevicePixels, Font, FontRun, FontStyle, FontWeight, GlyphId, PlatformTextSystem as _,
+    RenderGlyphParams, point, px,
 };
+
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows_numerics::Vector2;
 
 use super::{
     DirectWriteTextSystem, GlyphAnalysis, MAX_BITMAP_GLYPH_DIM, colr_v1,
-    d2d_color_glyph::{paint_bounds_from_rect, trim_transparent_pbgra},
+    d2d_color_glyph::{paint_bounds_from_rect, trim_transparent_bgra},
+    has_paint_graphs,
 };
 
 const COLOR_V1_FONT: &[u8] = include_bytes!("../../../gpui/test_fonts/GpuiTestColorV1.ttf");
@@ -61,17 +64,11 @@ fn colr_v1_solid_glyph_renders_dark_red_across_scales() -> Result<()> {
     let a_id = fonts
         .glyph_for_char(font_id, 'A')
         .context("missing 'A' in GpuiTestColorV1")?;
-    let has_colr_v1 = colr_v1::renderer().is_some();
-    assert_eq!(
+    assert!(
         fonts.state.read().fonts[font_id.0]
             .face_info
-            .is_color_glyph(a_id),
-        has_colr_v1,
-        "COLRv1 glyph 'A' classification must match runtime Direct2D COLRv1 support"
+            .is_color_glyph(a_id)
     );
-    if !has_colr_v1 {
-        return Ok(());
-    }
 
     // Shaping marks 'A' as emoji.
     let layout = fonts.layout_line(
@@ -137,9 +134,6 @@ fn colr_v1_solid_glyph_renders_dark_red_across_scales() -> Result<()> {
 
 #[test]
 fn colr_v1_gradients_composites_and_text_color_render_accurately() -> Result<()> {
-    if colr_v1::renderer().is_none() {
-        return Ok(());
-    }
     let fonts = DirectWriteTextSystem::new()?;
     fonts.add_fonts(vec![Cow::Borrowed(COLOR_V1_FONT)])?;
     let font_id = fonts.font_id(&Font {
@@ -278,6 +272,82 @@ fn segoe_ui_emoji_renders_colr_v1_fluent_shading() -> Result<()> {
 }
 
 #[test]
+fn paint_graphs_follow_the_scale_factor_and_have_no_border() -> Result<()> {
+    let fonts = DirectWriteTextSystem::new()?;
+    fonts.add_fonts(vec![Cow::Borrowed(COLOR_V1_FONT)])?;
+    let font_id = fonts.font_id(&Font {
+        family: "GpuiTestColorV1".into(),
+        ..Default::default()
+    })?;
+    for ch in ['A', 'L', 'R', 'S', 'C', 'N', 'T'] {
+        let glyph_id = fonts
+            .glyph_for_char(font_id, ch)
+            .with_context(|| format!("missing {ch:?}"))?;
+        let draw = |font_size, scale_factor| {
+            let params = render_params(font_id, glyph_id, font_size, scale_factor);
+            let bounds = fonts.glyph_raster_bounds(&params)?;
+            anyhow::Ok((bounds, fonts.rasterize_glyph(&params, bounds)?.1))
+        };
+        let (bounds, pixels) = draw(20.0, 2.0)?;
+        assert!(draw(40.0, 1.0)? == (bounds, pixels.clone()), "{ch:?}");
+
+        let width = bounds.size.width.0 as usize;
+        let rows: Vec<_> = pixels.as_chunks::<4>().0.chunks_exact(width).collect();
+        for row in [rows[0], rows[rows.len() - 1]] {
+            assert!(row.iter().any(|pixel| pixel[3] > 0), "{ch:?} {bounds:?}");
+        }
+        for column in [0, width - 1] {
+            assert!(
+                rows.iter().any(|row| row[column][3] > 0),
+                "{ch:?} {bounds:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Direct2D makes every layer of an emoji bolder and slants it if the font does so for text.
+#[test]
+fn emoji_keep_their_shape_in_bold_and_italic_text() -> Result<()> {
+    let fonts = DirectWriteTextSystem::new()?;
+    let draw = |weight, style| {
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            weight,
+            style,
+            ..Default::default()
+        })?;
+        let text = "a😀";
+        let len = text.len();
+        let layout = fonts.layout_line(text, px(28.0), &[FontRun { font_id, len }]);
+        let emoji = layout.runs.last().context("no emoji")?;
+        let has_paint_graphs = {
+            let state = fonts.state.read();
+            has_paint_graphs(&state.fonts[emoji.font_id.0].font_face)
+        };
+        let params = render_params(emoji.font_id, emoji.glyphs[0].id, 28.0, 1.0);
+        let bounds = fonts.glyph_raster_bounds(&params)?;
+        let (_, pixels) = fonts.rasterize_glyph(&params, bounds)?;
+        anyhow::Ok(has_paint_graphs.then_some((bounds, pixels)))
+    };
+    // Before Windows 11, the emoji font has only flat layers.
+    let Some(plain) = draw(FontWeight::NORMAL, FontStyle::Normal)? else {
+        return Ok(());
+    };
+    for (weight, style) in [
+        (FontWeight::BOLD, FontStyle::Normal),
+        (FontWeight::NORMAL, FontStyle::Italic),
+        (FontWeight::BOLD, FontStyle::Italic),
+    ] {
+        assert!(
+            draw(weight, style)?.as_ref() == Some(&plain),
+            "{weight:?} {style:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn paint_bounds_and_trim_guard_overflow_and_invalid_inputs() {
     let valid = D2D_RECT_F {
         left: 0.1,
@@ -337,8 +407,7 @@ fn paint_bounds_and_trim_guard_overflow_and_invalid_inputs() {
 
     // Fully transparent buffer trims to None.
     assert!(
-        trim_transparent_pbgra(point(DevicePixels(0), DevicePixels(0)), 2, 2, vec![0; 16])
-            .is_none()
+        trim_transparent_bgra(point(DevicePixels(0), DevicePixels(0)), 2, 2, vec![0; 16]).is_none()
     );
 
     // 4x4 buffer with non-zero alpha only at (1, 2) -> (2, 2).
@@ -346,7 +415,7 @@ fn paint_bounds_and_trim_guard_overflow_and_invalid_inputs() {
     pbgra[(2 * 4 + 1) * 4..][..4].copy_from_slice(&[10, 20, 30, 255]);
     pbgra[(2 * 4 + 2) * 4..][..4].copy_from_slice(&[40, 50, 60, 128]);
     let (trimmed_bounds, trimmed_pixels) =
-        trim_transparent_pbgra(point(DevicePixels(10), DevicePixels(-5)), 4, 4, pbgra).unwrap();
+        trim_transparent_bgra(point(DevicePixels(10), DevicePixels(-5)), 4, 4, pbgra).unwrap();
     assert_eq!(
         trimmed_bounds.origin,
         point(DevicePixels(11), DevicePixels(-3))
@@ -359,7 +428,7 @@ fn paint_bounds_and_trim_guard_overflow_and_invalid_inputs() {
     let mut single = vec![0u8; 4 * 4];
     single[4..8].copy_from_slice(&[0, 0, 255, 255]);
     assert!(
-        trim_transparent_pbgra(point(DevicePixels(i32::MAX), DevicePixels(0)), 2, 2, single)
+        trim_transparent_bgra(point(DevicePixels(i32::MAX), DevicePixels(0)), 2, 2, single)
             .is_none()
     );
 }

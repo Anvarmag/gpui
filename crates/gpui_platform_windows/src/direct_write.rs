@@ -1585,7 +1585,12 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Option<IDWriteGlyphRunAnalysis>> {
-        if self.fonts.get(params.font_id.0).is_none() || checked_em_size(params).is_none() {
+        let Some(font) = self.fonts.get(params.font_id.0) else {
+            return Ok(None);
+        };
+        // `render_paint_graph` draws the glyphs of a font with paint graphs, not DirectWrite.
+        if checked_em_size(params).is_none() || params.is_emoji && has_paint_graphs(&font.font_face)
+        {
             return Ok(None);
         }
         let batch = self.glyph_batches.lock().take(params);
@@ -1655,16 +1660,11 @@ impl DirectWriteState {
     ) -> Result<Option<ColorGlyph>> {
         let glyph_id = params.glyph_id.0 as u16;
         let glyph_ids = [glyph_id];
-        let font_face = &self.fonts[params.font_id.0].font_face;
+        // `IDWriteFactory4::TranslateColorGlyphRun` rejects `COLR_PAINT_TREE` with `E_INVALIDARG`.
+        if let Some(Some((bounds, pixels))) = self.paint_graph(params).log_err() {
+            return Ok(Some(ColorGlyph::Bitmap { bounds, pixels }));
+        }
         self.with_glyph_run(params, &glyph_ids, |glyph_run, origin| {
-            // `IDWriteFactory4::TranslateColorGlyphRun` rejects `COLR_PAINT_TREE` with
-            // `E_INVALIDARG`, so probe and draw `COLR` v1 paint graphs through Direct2D first.
-            if let Some(renderer) = colr_v1::renderer()
-                && let Some((bounds, pixels)) =
-                    renderer.render_glyph(font_face, glyph_run, glyph_id, origin)?
-            {
-                return Ok(Some(ColorGlyph::Bitmap { bounds, pixels }));
-            }
             let color_runs = match unsafe {
                 components.factory.TranslateColorGlyphRun(
                     origin,
@@ -1732,6 +1732,37 @@ impl DirectWriteState {
                 Ok(None)
             }
         })
+    }
+
+    /// Draws a glyph from its paint graph into straight BGRA pixels, without the transparent rows
+    /// and columns around it. Returns `None` if it has no paint graph or nothing to see.
+    fn paint_graph(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> Result<Option<(Bounds<DevicePixels>, Vec<u8>)>> {
+        let font_face = &self.fonts[params.font_id.0].font_face;
+        if !has_paint_graphs(font_face) {
+            return Ok(None);
+        }
+        let Some(file) = FontFileKey::for_face(font_face).and_then(|key| key.read()) else {
+            return Ok(None);
+        };
+        // SAFETY: the state owns `font_face`.
+        let index = unsafe { font_face.GetIndex() };
+        let coords = normalized_font_coords(&file, index, font_axis_values(font_face));
+        let em_size = params.font_size.as_f32() * params.scale_factor;
+        let image = render_paint_graph(&file, index, &coords, params.glyph_id, em_size)?;
+        let Some(PaintGraphImage { bounds, mut rgba }) = image else {
+            return Ok(None);
+        };
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let Bounds { origin, size } = bounds;
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        Ok(d2d_color_glyph::trim_transparent_bgra(
+            origin, width, height, rgba,
+        ))
     }
 
     #[cfg(test)]
@@ -3855,13 +3886,12 @@ fn get_system_ui_font_name() -> SharedString {
     }
 }
 
-/// The glyphs DirectWrite draws in color: `COLR` version 0 layers, `COLR` version 1 paint graphs
-/// (when supported by Direct2D on this Windows version), OpenType `SVG ` color glyphs (when
-/// `ID2D1DeviceContext4` is available), and color bitmaps (`CBDT` and `sbix`: `PNG`, `JPEG`,
-/// `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
-fn color_glyph_support() -> ColorGlyphSupport {
-    ColorGlyphSupport {
-        colr: if colr_v1::renderer().is_some() {
+/// The glyphs drawn in color: `COLR` version 0 layers, `COLR` version 1 paint graphs if the face has
+/// TrueType outlines, OpenType `SVG ` color glyphs (when `ID2D1DeviceContext4` is available), and
+/// color bitmaps (`CBDT` and `sbix`: `PNG`, `JPEG`, `TIFF`, and `PREMULTIPLIED_B8G8R8A8`).
+fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
+    let support = ColorGlyphSupport {
+        colr: if has_paint_graphs(font_face) {
             ColrSupport::LayersAndPaintGraphs
         } else {
             ColrSupport::Layers
@@ -3872,11 +3902,35 @@ fn color_glyph_support() -> ColorGlyphSupport {
         } else {
             ColorSvgSupport::NotDrawn
         },
-    }
+    };
+    FontFaceInfo::from_tables(|tag| FontTable::new(font_face, tag), support)
 }
 
-fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
-    FontFaceInfo::from_tables(|tag| FontTable::new(font_face, tag), color_glyph_support())
+/// Whether the face has `COLR` version 1 and the outlines that `render_paint_graph` reads.
+fn has_paint_graphs(font_face: &IDWriteFontFace3) -> bool {
+    FontTable::new(font_face, *b"COLR").is_some_and(|colr| colr.starts_with(&[0, 1]))
+        && FontTable::new(font_face, *b"glyf").is_some()
+}
+
+/// Returns the values of the axes of a variable font, or nothing for other fonts.
+fn font_axis_values(font_face: &IDWriteFontFace3) -> Vec<([u8; 4], f32)> {
+    let Ok(font_face) = font_face.cast::<IDWriteFontFace5>() else {
+        return Vec::new();
+    };
+    // SAFETY: the face is live, and `values` has as many places as the face has values.
+    let values = unsafe {
+        if !font_face.HasVariations().as_bool() {
+            return Vec::new();
+        }
+        let count = font_face.GetFontAxisValueCount() as usize;
+        let mut values = vec![DWRITE_FONT_AXIS_VALUE::default(); count];
+        font_face.GetFontAxisValues(&mut values).map(|()| values)
+    };
+    let values = values.log_err().unwrap_or_default();
+    let values = values.into_iter();
+    values
+        .map(|DWRITE_FONT_AXIS_VALUE { axisTag, value }| (axisTag.0.to_le_bytes(), value))
+        .collect()
 }
 
 /// A table of a font face, borrowed from DirectWrite.
@@ -3972,11 +4026,11 @@ mod batch_tests;
 #[cfg(test)]
 mod color_bitmap_tests;
 #[cfg(test)]
-mod colr_v1_tests;
-#[cfg(test)]
 mod emoji_line_tests;
 #[cfg(test)]
 mod font_bounds_tests;
+#[cfg(test)]
+mod paint_graph_tests;
 #[cfg(test)]
 mod parallel_tests;
 #[cfg(test)]
