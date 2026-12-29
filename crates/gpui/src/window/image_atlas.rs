@@ -5294,7 +5294,7 @@ mod tests {
                     window.with_element_state(global_id.unwrap(), |state: Option<usize>, _| {
                         match state {
                             Some(existing) => (existing, existing),
-                            None => (77, 77),
+                            None => (0, 77),
                         }
                     });
                 self.observed.set(value);
@@ -5390,7 +5390,12 @@ mod tests {
         let focus_handle = view.read_with(&test_cx, |view, _| view.focus_handle.clone());
         let mut cx = crate::VisualTestContext::from_window(handle.into(), &test_cx);
 
-        let _event_sub = view.update(&mut cx, |_, cx| {
+        let _event_sub = test_cx.update(|cx| {
+            cx.subscribe(&view, |_, event: &BigEvent, _| {
+                assert!(event.0.iter().all(|&byte| byte == 9));
+            })
+        });
+        view.update(&mut cx, |_, cx| {
             cx.emit(BigEvent([9u8; 64 * 1024]));
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
