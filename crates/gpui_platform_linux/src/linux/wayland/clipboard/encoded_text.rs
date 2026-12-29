@@ -125,13 +125,17 @@ fn decode_bytes(bytes: Vec<u8>, encoding: Encoding) -> Option<String> {
 
 impl<T: ReceiveData> DataOffer<T> {
     pub(super) fn read_encoded_text(&self, connection: &Connection) -> Option<ClipboardItem> {
+        let mut tried = 0u8;
         for mime in &self.mime_types {
             let Some(encoding) = encoding(mime) else {
                 continue;
             };
-            let Some(bytes) = self.read_bytes(connection, mime) else {
-                return None;
-            };
+            let bit = 1 << encoding as u8;
+            if tried & bit != 0 {
+                continue;
+            }
+            tried |= bit;
+            let bytes = self.read_bytes(connection, mime)?;
             if let Some(text) = decode_bytes(bytes, encoding) {
                 return Some(ClipboardItem::new_string(text));
             }
@@ -256,6 +260,39 @@ mod tests {
             offer.read_encoded_text(&connection),
             Some(ClipboardItem::new_string("é".into()))
         );
+    }
+
+    #[test]
+    fn reads_each_encoding_once_even_when_the_offer_repeats_it() {
+        #[derive(Default)]
+        struct Repeated(std::cell::Cell<usize>);
+
+        impl ReceiveData for Repeated {
+            fn receive_data(&self, mime: String, fd: BorrowedFd<'_>) {
+                self.0.set(self.0.get() + 1);
+                let data = if mime.ends_with("iso-8859-1") { 65 } else { 0 };
+                File::from(fd.try_clone_to_owned().unwrap())
+                    .write_all(&[data])
+                    .unwrap();
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Repeated::default());
+        for mime in [
+            "text/plain;charset=utf-16le",
+            "text/plain;charset=utf-16le",
+            "text/plain;charset=UTF-16LE;format=flowed",
+            "text/plain;charset=iso-8859-1",
+        ] {
+            offer.add_mime_type(mime.into());
+        }
+        assert_eq!(
+            offer.read_encoded_text(&connection),
+            Some(ClipboardItem::new_string("A".into()))
+        );
+        assert_eq!(offer.inner.0.get(), 2);
     }
 
     #[test]

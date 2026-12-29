@@ -61,12 +61,11 @@ pub(crate) struct Clipboard {
 }
 
 mod copied_files;
+mod encoded_text;
 
 pub(crate) trait ReceiveData {
     fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>);
 }
-
-mod encoded_text;
 
 impl ReceiveData for WlDataOffer {
     fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
@@ -501,37 +500,12 @@ impl Clipboard {
         }
     }
 
-    pub(super) fn read(
-        &mut self,
-        preferences: &ClipboardImagePreferences,
-    ) -> Option<ClipboardItem> {
-        self.read_preferred_formats(preferences).or_else(|| {
-            let offer = self.current_offer.as_ref()?;
-            let item = offer.read_encoded_text(&self.connection)?;
-            self.cached_read = Some(item.clone());
-            Some(item)
-        })
-    }
-
-    pub(super) fn read_primary(
-        &mut self,
-        preferences: &ClipboardImagePreferences,
-    ) -> Option<ClipboardItem> {
-        self.read_primary_preferred_formats(preferences)
-            .or_else(|| {
-                let offer = self.current_primary_offer.as_ref()?;
-                let item = offer.read_encoded_text(&self.connection)?;
-                self.cached_primary_read = Some(item.clone());
-                Some(item)
-            })
-    }
-
     pub(super) fn invalidate_reads(&mut self) {
         self.cached_read = None;
         self.cached_primary_read = None;
     }
 
-    fn read_preferred_formats(
+    pub(super) fn read(
         &mut self,
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
@@ -552,13 +526,14 @@ impl Clipboard {
 
         let item = offer
             .read_copied_files(&self.connection)
-            .or_else(|| offer.read_text_or_image(&self.connection, preferences))?;
+            .or_else(|| offer.read_text_or_image(&self.connection, preferences))
+            .or_else(|| offer.read_encoded_text(&self.connection))?;
 
         self.cached_read = Some(item.clone());
         Some(item)
     }
 
-    fn read_primary_preferred_formats(
+    pub(super) fn read_primary(
         &mut self,
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
@@ -578,7 +553,9 @@ impl Clipboard {
             return Some(contents.clone());
         }
 
-        let item = offer.read_text_or_image(&self.connection, preferences)?;
+        let item = offer
+            .read_text_or_image(&self.connection, preferences)
+            .or_else(|| offer.read_encoded_text(&self.connection))?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)
