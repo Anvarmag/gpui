@@ -48,8 +48,6 @@ impl GpuRecovery {
         });
     }
 
-    /// Resets the retry attempt counter after a successful recovery or explicit surface
-    /// reconfigure so future recovery attempts start from the initial delay again.
     pub(super) fn reset(&self) {
         let mut state = self.0.get();
         state.attempts = 0;
@@ -188,7 +186,6 @@ mod tests {
         assert_eq!(observed, expected);
         assert_eq!(wakes.get(), MAX_ATTEMPTS);
 
-        // Once the retry cap is reached, no more timers are armed.
         for _ in 0..3 {
             let wakes = wakes.clone();
             let delay = recovery.schedule_with(
@@ -203,7 +200,6 @@ mod tests {
         event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
         assert_eq!(wakes.get(), MAX_ATTEMPTS);
 
-        // Resetting restores the initial 350 ms delay and re-enables scheduling.
         recovery.reset();
         let wakes_after_reset = wakes.clone();
         let first_after_reset = recovery.schedule_with(

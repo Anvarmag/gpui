@@ -1107,8 +1107,6 @@ enum PresentationState {
     Presented,
     RetryBeforeFirstPresent,
     RetryAfterPresent,
-    /// The surface reported `Occluded`; wait for the compositor's frame callback or a configure
-    /// event rather than arming a 16 ms retry timer.
     Occluded,
 }
 
@@ -1570,15 +1568,11 @@ impl WaylandWindowStatePtr {
 
         match state.presentation {
             PresentationState::Occluded => {
-                // Let the compositor pace occluded retries with a frame callback instead of
-                // polling on a 16 ms timer.
                 state.request_frame_callback();
                 self.frame_loop.set(FrameLoop::AwaitingCallback);
                 return;
             }
             PresentationState::RetryAfterPresent if frame_loop == FrameLoop::PresentationFailed => {
-                // Let the compositor pace retries after an initial present so an occluded window
-                // does not keep polling.
                 state.request_frame_callback();
                 self.frame_loop.set(FrameLoop::AwaitingCallback);
                 return;
@@ -1971,7 +1965,10 @@ impl WaylandWindowStatePtr {
             // The acknowledgement takes effect with the next commit, without attaching a buffer.
             self.state.borrow().surface.commit();
         } else {
-            if state.common.visibility.is_visible() && self.frame_loop.get() == FrameLoop::Suspended
+            if state.common.visibility.is_visible()
+                && (self.frame_loop.get() == FrameLoop::Suspended
+                    || (self.frame_loop.get() == FrameLoop::AwaitingCallback
+                        && state.presentation == PresentationState::Occluded))
             {
                 self.frame_loop.set(FrameLoop::Parked);
             }

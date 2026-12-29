@@ -174,16 +174,11 @@ trait OptionalRendererFeatures {
 
 impl OptionalRendererFeatures for WgpuRenderer {}
 
-/// The outcome of [`Renderer::draw`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RenderOutcome {
-    /// The frame was submitted and presented.
     Presented,
-    /// The surface is occluded or unconfigured and should wait for visibility/exposure events.
     Occluded,
-    /// Presentation failed transiently and may succeed if retried.
     Retryable,
-    /// The GPU device or surface was lost and requires recovery.
     Lost,
 }
 
@@ -205,8 +200,6 @@ impl<S: CpuSurface> Renderer<S> {
         }
     }
 
-    /// Releases transient renderer buffers while keeping the surface configured and displaying its
-    /// last presented frame.
     pub(super) fn release_idle_buffers(&mut self) {
         match self {
             Self::Wgpu(renderer) => renderer.release_idle_buffers(),
@@ -383,10 +376,9 @@ impl<S: CpuSurface> Renderer<S> {
         }
     }
 
-    /// Draws `scene` and reports whether it was presented, occluded, retryable, or lost.
     pub(crate) fn draw(&mut self, scene: &Scene) -> RenderOutcome {
         match self {
-            Self::Wgpu(renderer) => match renderer.draw(scene) {
+            Self::Wgpu(renderer) => match renderer.draw_with_outcome(scene) {
                 WgpuDrawOutcome::Presented => RenderOutcome::Presented,
                 WgpuDrawOutcome::Occluded => RenderOutcome::Occluded,
                 WgpuDrawOutcome::Retryable => RenderOutcome::Retryable,

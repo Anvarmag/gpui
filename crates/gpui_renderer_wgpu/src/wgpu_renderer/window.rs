@@ -312,9 +312,13 @@ impl WindowRenderer {
         self.ready().and_then(SurfaceRenderer::frame_crop)
     }
 
-    pub fn draw(&mut self, scene: &Scene) -> WgpuDrawOutcome {
+    pub fn draw(&mut self, scene: &Scene) -> bool {
+        self.draw_with_outcome(scene).is_presented()
+    }
+
+    pub fn draw_with_outcome(&mut self, scene: &Scene) -> WgpuDrawOutcome {
         match &mut self.state {
-            State::Ready(renderer) => renderer.draw(scene),
+            State::Ready(renderer) => renderer.draw_with_outcome(scene),
             State::Deferred(_) | State::Released(_) => WgpuDrawOutcome::Lost,
         }
     }
@@ -401,8 +405,6 @@ impl WindowRenderer {
         renderer.render_to_image(scene, background)
     }
 
-    /// Frees transient GPU and CPU buffers while keeping the surface configured and showing its
-    /// last presented frame.
     pub fn release_idle_buffers(&mut self) {
         if let Some(renderer) = self.ready_mut() {
             renderer.release_idle_buffers();

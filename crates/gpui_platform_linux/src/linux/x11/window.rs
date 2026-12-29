@@ -576,21 +576,16 @@ const PRESENT_RETRY_MAX_ATTEMPTS: u32 = 8;
 enum PresentRetry {
     #[default]
     Active,
-    /// A backoff timer is armed; suppress refresh-loop ticks until it fires or an external event
-    /// wakes the window.
     Pending {
         attempts: u32,
         token: RegistrationToken,
     },
-    /// A backoff timer fired or an external visibility/configure event woke a previously failed
-    /// presentation; allow one retry frame with `require_presentation = true`.
-    RetryDue { attempts: u32 },
-    /// Retries are exhausted, the surface is occluded, or GPU recovery owns the wake.
+    RetryDue {
+        attempts: u32,
+    },
     WaitingForExternalWake,
 }
 
-/// Coordinates X11's periodic refresh loop with bounded retry backoff so active animations cannot
-/// spin full redraws while presentation is waiting on a backoff timer or external wake.
 struct X11FrameLoop {
     next_frame: Cell<NextFrame>,
     present_retry: RefCell<PresentRetry>,
@@ -797,13 +792,19 @@ enum X11DrawAction {
     ScheduleGpuRecovery,
 }
 
-fn x11_draw_action(outcome: RenderOutcome, visible: bool) -> X11DrawAction {
+fn x11_draw_action(
+    outcome: RenderOutcome,
+    visibility: WindowVisibility,
+    needs_redraw: bool,
+    redraw_requested: &mut bool,
+) -> X11DrawAction {
+    *redraw_requested |= needs_redraw;
     match outcome {
         RenderOutcome::Presented => X11DrawAction::Presented,
         RenderOutcome::Lost => X11DrawAction::ScheduleGpuRecovery,
         RenderOutcome::Occluded => X11DrawAction::WaitForVisibilityEvent,
         RenderOutcome::Retryable => {
-            if visible {
+            if visibility.is_visible() {
                 X11DrawAction::RetryWithBackoff
             } else {
                 X11DrawAction::WaitForVisibilityEvent
@@ -2275,8 +2276,6 @@ impl X11WindowStatePtr {
         self.frame_loop.reset(&self.loop_handle);
     }
 
-    /// Resumes an occluded or retry-exhausted window once X11 reports a visibility, map, or
-    /// configure event while the window is visible.
     pub(super) fn resume_after_visibility_event(&self) {
         let (visible, redraw_requested, client_for_recovery) = {
             let state = self.state.borrow();
@@ -2328,9 +2327,6 @@ impl X11WindowStatePtr {
 
     pub(crate) fn refresh(&self, request_frame_options: RequestFrameOptions) {
         // An Expose can arrive before the window manager clears _NET_WM_STATE_HIDDEN.
-        // Expose events can also present a frame before the refresh timer runs, so every frame
-        // request honors a pending redraw: after device recovery, when the renderer needs one, or
-        // after a setting that changes what text paints.
         if self.frame_loop.refresh(
             request_frame_options,
             || self.state.borrow().common.visibility.is_visible(),
@@ -3263,11 +3259,15 @@ impl PlatformWindow for X11Window {
         };
         let needs_redraw = renderer.needs_redraw();
 
-        match x11_draw_action(outcome, visible) {
+        match x11_draw_action(
+            outcome,
+            inner.common.visibility,
+            needs_redraw,
+            &mut inner.common.redraw_requested,
+        ) {
             X11DrawAction::Presented => {
                 self.0.reset_present_retry();
                 if needs_redraw {
-                    inner.common.redraw_requested = true;
                     self.0.schedule_frame();
                 }
                 self.0.keep_buffers_while(inner.common.visibility, inner);
@@ -4365,36 +4365,42 @@ mod tests {
 
     #[test]
     fn x11_draw_action_never_spins_when_occluded_or_hidden() {
+        let action = |outcome, visibility| {
+            let mut redraw = false;
+            let action = x11_draw_action(outcome, visibility, false, &mut redraw);
+            assert!(!redraw);
+            action
+        };
         assert_eq!(
-            x11_draw_action(RenderOutcome::Presented, true),
+            action(RenderOutcome::Presented, WindowVisibility::Visible),
             X11DrawAction::Presented
         );
         assert_eq!(
-            x11_draw_action(RenderOutcome::Presented, false),
+            action(RenderOutcome::Presented, WindowVisibility::Hidden),
             X11DrawAction::Presented
         );
         assert_eq!(
-            x11_draw_action(RenderOutcome::Occluded, true),
+            action(RenderOutcome::Occluded, WindowVisibility::Visible),
             X11DrawAction::WaitForVisibilityEvent
         );
         assert_eq!(
-            x11_draw_action(RenderOutcome::Occluded, false),
+            action(RenderOutcome::Occluded, WindowVisibility::Hidden),
             X11DrawAction::WaitForVisibilityEvent
         );
         assert_eq!(
-            x11_draw_action(RenderOutcome::Retryable, true),
+            action(RenderOutcome::Retryable, WindowVisibility::Visible),
             X11DrawAction::RetryWithBackoff
         );
         assert_eq!(
-            x11_draw_action(RenderOutcome::Retryable, false),
+            action(RenderOutcome::Retryable, WindowVisibility::Hidden),
             X11DrawAction::WaitForVisibilityEvent
         );
         assert_eq!(
-            x11_draw_action(RenderOutcome::Lost, true),
+            action(RenderOutcome::Lost, WindowVisibility::Visible),
             X11DrawAction::ScheduleGpuRecovery
         );
         assert_eq!(
-            x11_draw_action(RenderOutcome::Lost, false),
+            action(RenderOutcome::Lost, WindowVisibility::Hidden),
             X11DrawAction::ScheduleGpuRecovery
         );
     }
@@ -4432,7 +4438,6 @@ mod tests {
             );
             observed.push(delay.expect("retry within cap should schedule"));
 
-            // Duplicate schedule while a timer is already pending is ignored.
             let dup =
                 frame_loop.schedule_present_retry_with(&handle, |_| Timer::immediate(), || {});
             assert_eq!(dup, None);
@@ -4442,13 +4447,11 @@ mod tests {
         assert_eq!(observed, expected);
         assert_eq!(fires.get(), PRESENT_RETRY_MAX_ATTEMPTS);
 
-        // Exhausted retries stop arming timers and park until an external wake.
         assert_eq!(
             frame_loop.schedule_present_retry_with(&handle, |_| Timer::immediate(), || {}),
             None
         );
 
-        // Reset restores initial delay and cancels any armed timer before it fires.
         assert!(frame_loop.reset(&handle));
         let fires_after_cancel = fires.clone();
         assert_eq!(
@@ -4476,6 +4479,7 @@ mod tests {
         let visible = Rc::new(Cell::new(true));
         let loop_restarts = Rc::new(Cell::new(0u32));
         let draw_outcome = Rc::new(Cell::new(RenderOutcome::Retryable));
+        let atlas_cleared = Rc::new(Cell::new(false));
         let observed_options = Rc::new(RefCell::new(Vec::<RequestFrameOptions>::new()));
         let retry_delays = Rc::new(RefCell::new(Vec::<Duration>::new()));
 
@@ -4486,11 +4490,25 @@ mod tests {
             let visible = visible.clone();
             let loop_restarts = loop_restarts.clone();
             let draw_outcome = draw_outcome.clone();
+            let atlas_cleared = atlas_cleared.clone();
             let observed_options = observed_options.clone();
             let retry_delays = retry_delays.clone();
             move |options| {
                 observed_options.borrow_mut().push(options);
-                match x11_draw_action(draw_outcome.get(), visible.get()) {
+                let visibility = if visible.get() {
+                    WindowVisibility::Visible
+                } else {
+                    WindowVisibility::Hidden
+                };
+                let mut redraw = redraw_requested.get();
+                let action = x11_draw_action(
+                    draw_outcome.get(),
+                    visibility,
+                    atlas_cleared.take(),
+                    &mut redraw,
+                );
+                redraw_requested.set(redraw);
+                match action {
                     X11DrawAction::Presented => {
                         frame_loop.reset(&handle);
                     }
@@ -4524,7 +4542,6 @@ mod tests {
                         redraw_requested.set(false);
                     }
                 }
-                // Simulate an active scene animation requesting the next frame on every tick.
                 frame_loop.schedule_frame(|| {
                     loop_restarts.set(loop_restarts.get() + 1);
                 });
@@ -4547,8 +4564,6 @@ mod tests {
             )
         };
 
-        // Initial animated tick times out: retry timer is armed, animation's schedule_frame is
-        // suppressed, and the periodic refresh loop stops immediately.
         assert!(run_periodic_tick(false));
         assert_eq!(observed_options.borrow().len(), 1);
         assert!(!observed_options.borrow()[0].force_render);
@@ -4557,8 +4572,6 @@ mod tests {
         assert!(!frame_loop.take_scheduled_frame());
         frame_loop.mark_loop_stopped();
 
-        // Repeated timeouts back off across the cap without allowing intermediate animation ticks
-        // or forced full redraws while each retry timer is pending.
         for retry_index in 0..PRESENT_RETRY_MAX_ATTEMPTS {
             let restarts_before = loop_restarts.get();
             assert!(!frame_loop.schedule_frame(|| {
@@ -4568,7 +4581,6 @@ mod tests {
             assert!(!run_periodic_tick(false));
             assert_eq!(observed_options.borrow().len(), (retry_index + 1) as usize);
 
-            // Fire the pending backoff timer: wakes one retry tick with require_presentation.
             event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
             assert_eq!(loop_restarts.get(), restarts_before + 1);
             frame_loop.mark_loop_running();
@@ -4601,7 +4613,6 @@ mod tests {
             (PRESENT_RETRY_MAX_ATTEMPTS + 1) as usize
         );
 
-        // Once exhausted, no timer fires and animation schedule_frame/refresh ticks stay gated.
         let restarts_at_exhaustion = loop_restarts.get();
         event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
         assert_eq!(loop_restarts.get(), restarts_at_exhaustion);
@@ -4615,8 +4626,6 @@ mod tests {
         assert_eq!(loop_restarts.get(), restarts_at_exhaustion);
         assert_eq!(observed_options.borrow().len(), frames_at_exhaustion);
 
-        // A visibility/configure event wakes the parked window, and once presentation succeeds the
-        // animation resumes scheduling normal frames.
         assert!(frame_loop.wake_from_visibility_event(&handle, true));
         assert!(frame_loop.schedule_frame(|| {
             loop_restarts.set(loop_restarts.get() + 1);
@@ -4631,20 +4640,31 @@ mod tests {
         assert!(!wake_options.force_render);
         assert!(frame_loop.take_scheduled_frame());
 
-        // Occluded surfaces also gate active animations until an external Expose/visibility wake.
+        draw_outcome.set(RenderOutcome::Retryable);
+        atlas_cleared.set(true);
+        assert!(run_periodic_tick(false));
+        assert!(!frame_loop.take_scheduled_frame());
+        assert!(!run_periodic_tick(false));
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        draw_outcome.set(RenderOutcome::Presented);
+        assert!(run_periodic_tick(false));
+        assert!(observed_options.borrow().last().unwrap().force_render);
+        assert!(frame_loop.take_scheduled_frame());
+        assert!(run_periodic_tick(false));
+        assert!(!observed_options.borrow().last().unwrap().force_render);
+        assert!(frame_loop.take_scheduled_frame());
+
         draw_outcome.set(RenderOutcome::Occluded);
         assert!(run_periodic_tick(false));
         assert!(!frame_loop.take_scheduled_frame());
         frame_loop.mark_loop_stopped();
         assert!(!run_periodic_tick(false));
 
-        // Expose resets the gate and presents again.
         assert!(frame_loop.reset(&handle));
         draw_outcome.set(RenderOutcome::Presented);
         assert!(run_periodic_tick(true));
         assert!(frame_loop.take_scheduled_frame());
 
-        // Lost GPU parks active animations until GPU recovery wakes the window with a forced redraw.
         draw_outcome.set(RenderOutcome::Lost);
         assert!(run_periodic_tick(false));
         assert!(!frame_loop.take_scheduled_frame());

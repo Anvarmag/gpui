@@ -10,8 +10,6 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 const IDLE_BUFFER_RELEASE_DELAY: Duration = Duration::from_secs(30);
 
-/// Releases transient renderer buffers once a visible window has not presented a frame for 30
-/// seconds, without unconfiguring its surface or waking the CPU periodically once trimmed.
 #[derive(Default)]
 pub(super) struct IdleBufferRelease {
     generation: Rc<Cell<u64>>,
@@ -20,9 +18,6 @@ pub(super) struct IdleBufferRelease {
 }
 
 impl IdleBufferRelease {
-    /// Marks that the window presented a frame. While already armed, this only increments a
-    /// generation counter so 60/120 Hz rendering performs no allocations or timer churn; once the
-    /// window stays idle for `IDLE_BUFFER_RELEASE_DELAY`, `release` runs once and the timer exits.
     pub(super) fn note_presented(
         &mut self,
         executor: &ForegroundExecutor,
@@ -388,33 +383,27 @@ mod tests {
         arm(&mut idle);
         assert!(idle.is_armed());
 
-        // Presenting again during the 30 s window keeps the timer alive without firing early.
         cx.advance_clock(Duration::from_secs(20));
         cx.run_until_parked();
         assert_eq!(releases.get(), 0);
         arm(&mut idle);
         assert!(idle.is_armed());
 
-        // Advancing 10 s reaches the initial timer wakeup, which observes the newer frame and waits
-        // another full interval instead of trimming while active.
         cx.advance_clock(Duration::from_secs(10));
         cx.run_until_parked();
         assert_eq!(releases.get(), 0);
         assert!(idle.is_armed());
 
-        // After a full idle interval with no new frames, release runs once and disarms.
         cx.advance_clock(IDLE_BUFFER_RELEASE_DELAY);
         cx.run_until_parked();
         assert_eq!(releases.get(), 1);
         assert!(!idle.is_armed());
 
-        // Staying idle for hours does not fire again.
         cx.advance_clock(Duration::from_secs(3600));
         cx.run_until_parked();
         assert_eq!(releases.get(), 1);
         assert!(!idle.is_armed());
 
-        // Presenting a new frame re-arms cleanly, and cancel() prevents release.
         arm(&mut idle);
         assert!(idle.is_armed());
         idle.cancel();

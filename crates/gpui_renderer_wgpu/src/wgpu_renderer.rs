@@ -123,18 +123,11 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
-/// The outcome of [`WgpuRenderer::draw`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WgpuDrawOutcome {
-    /// The frame was rendered and presented to the surface.
     Presented,
-    /// The surface is occluded or unconfigured; callers should wait for visibility, exposure, or
-    /// reconfigure events rather than retrying on a timer.
     Occluded,
-    /// Presentation did not complete because of a transient condition (`Timeout`, `Outdated`, or a
-    /// recoverable frame error) and may succeed if retried.
     Retryable,
-    /// The device or surface was lost and requires recovery before drawing can resume.
     Lost,
 }
 
@@ -1879,7 +1872,12 @@ impl SurfaceRenderer {
         gpui::bgra_image_from_readback(pixels.width, pixels.height, pixels.bytes, opaque)
     }
 
-    pub fn draw(&mut self, scene: &Scene) -> WgpuDrawOutcome {
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    pub fn draw(&mut self, scene: &Scene) -> bool {
+        self.draw_with_outcome(scene).is_presented()
+    }
+
+    pub fn draw_with_outcome(&mut self, scene: &Scene) -> WgpuDrawOutcome {
         let crop = self.frame_crop();
         let mut shown = self.shown.take().unwrap_or_default();
         #[cfg(target_family = "wasm")]
@@ -3805,8 +3803,6 @@ impl WgpuRendererCore {
     expect(unreachable_pub, reason = "`WindowRenderer` wraps it")
 )]
 impl SurfaceRenderer {
-    /// Frees transient GPU and CPU buffers while keeping the surface configured and showing its
-    /// last presented frame.
     pub fn release_idle_buffers(&mut self) {
         if let Some(core) = self.core_mut() {
             core.release_surface_attachments();
@@ -8105,7 +8101,6 @@ fn fs_main() -> @location(0) vec4<f32> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let min_capacity = renderer.core.instance_retention.min_capacity;
 
-        // Grow instance_data_buffer well past min_capacity with many quads.
         let mut big_scene = Scene::default();
         for index in 0..2_000 {
             let x = (index % 64) as f32;
@@ -8129,7 +8124,6 @@ fn fs_main() -> @location(0) vec4<f32> {
         renderer.render_scene(&big_scene, device_size(64, 64))?;
         assert!(renderer.instance_data_capacity() > min_capacity);
 
-        // Stage a small image into the atlas so CPU staging buffers are non-empty.
         let small_key = gpui::AtlasKey::Image(gpui::RenderImageParams {
             image_id: gpui::ImageId(992),
             frame_index: 0,
@@ -8147,7 +8141,6 @@ fn fs_main() -> @location(0) vec4<f32> {
         )?;
         assert!(renderer.core.atlas.staging_buffer_bytes() > 0);
 
-        // Cache two effect images: drop one owner and keep the other alive.
         let live_image = Rc::new(gpui::EffectImage {
             texture: gpui::EffectTexture {
                 size: [4, 4],
@@ -8212,7 +8205,6 @@ fn fs_main() -> @location(0) vec4<f32> {
             assert!(Rc::strong_count(&live_image) == 1);
         }
 
-        // Calling release_surface_attachments a second time must not reallocate again.
         renderer.release_surface_attachments();
         assert_eq!(
             renderer.instance_data_reallocation_count(),

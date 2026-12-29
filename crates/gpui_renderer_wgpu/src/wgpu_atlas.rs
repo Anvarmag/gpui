@@ -184,7 +184,6 @@ impl WgpuAtlas {
         textures.frame += 1;
     }
 
-    /// Flushes any staged tile writes and releases the CPU staging buffers used to batch uploads.
     pub fn release_staging_buffers(&self) {
         let textures = &mut self.state.borrow_mut().backend;
         if textures.device_lost() {
@@ -3726,7 +3725,6 @@ mod tests {
             assert_eq!(backend.shelf_strips.used_len, 0);
         }
 
-        // Flushed writes must survive releasing the CPU staging vectors.
         context.queue.submit([]);
         let (image_tex_width, image_full) = {
             let state = atlas.state.borrow();

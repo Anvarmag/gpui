@@ -392,8 +392,7 @@ impl Effects {
         }
     }
 
-    /// Drops the textures that are only needed while a frame is drawn, and any kept images whose
-    /// owners were dropped.
+    /// Drops the textures that are only needed while a frame is drawn.
     pub(super) fn release_temporaries(&mut self) {
         self.clear_views();
         self.uploads.clear();

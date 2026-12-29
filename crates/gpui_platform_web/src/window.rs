@@ -946,7 +946,7 @@ impl PlatformWindow for WebWindow {
         }
 
         let mut state = self.inner.state.borrow_mut();
-        let outcome = state.renderer.draw(scene);
+        let outcome = state.renderer.draw_with_outcome(scene);
         if state.renderer.needs_redraw() {
             self.inner.redraw_requested.set(true);
         }
