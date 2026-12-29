@@ -69,23 +69,15 @@ impl Crossings {
     }
 
     fn prepare(&mut self, pixels: usize, lines: usize, already_clean: bool) {
-        if already_clean {
-            if self.steps.len() < pixels {
-                self.steps.resize(pixels, 0.0);
-            }
-            if self.closeness.len() < pixels {
-                self.closeness.resize(pixels, 0.0);
-            }
-        } else {
-            for values in [&mut self.steps, &mut self.closeness] {
-                if values.len() < pixels {
-                    values.clear();
-                    values.resize(pixels, 0.0);
-                } else {
-                    values[..pixels].fill(0.0);
-                    values.truncate(pixels);
-                }
-            }
+        if !already_clean {
+            self.reset(pixels, lines);
+            return;
+        }
+        if self.steps.len() < pixels {
+            self.steps.resize(pixels, 0.0);
+        }
+        if self.closeness.len() < pixels {
+            self.closeness.resize(pixels, 0.0);
         }
         if self.first_steps.len() < lines {
             self.first_steps.clear();
@@ -2010,7 +2002,8 @@ mod tests {
         assert!(paths.up.steps.iter().all(|&v| v == 0.0));
         assert!(paths.up.closeness.iter().all(|&v| v == 0.0));
         assert_eq!(paths.left.steps.len(), 16);
-        assert!((0..4).all(|r| !paths.row_has_any_crossing(r)));
+        assert_eq!(paths.mask_words, 1);
+        assert_eq!(paths.row_masks, [0; 4]);
     }
 
     #[test]

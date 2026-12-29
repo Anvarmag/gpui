@@ -239,16 +239,9 @@ impl<'a> Gradient<'a> {
         let center_x = self.center[0];
         let step_x = self.step[0];
         match ramp {
-            Ramp::Opaque(ramps) => fill_diagonal_opaque(
-                row,
-                x,
-                &ramps[y as usize % 4],
-                center_x,
-                step_x,
-                y_term,
-                start,
-                end,
-            ),
+            Ramp::Opaque(ramps) => {
+                fill_diagonal_opaque(row, x, &ramps[y as usize % 4], self, y_term)
+            }
             Ramp::Translucent(ramp) => {
                 if let Some(layers) = ramp.layers(row.len()) {
                     let row_idx = y as usize % 4;
@@ -257,11 +250,8 @@ impl<'a> Gradient<'a> {
                         x,
                         &layers.source[row_idx],
                         &layers.keep257[row_idx],
-                        center_x,
-                        step_x,
+                        self,
                         y_term,
-                        start,
-                        end,
                     );
                 } else {
                     let mut steps = [0; COLD_CHUNK];
@@ -345,12 +335,12 @@ fn fill_diagonal_opaque(
     row: &mut [u32],
     x: i32,
     row_ramps: &[[[u8; 4]; RAMP]; 4],
-    center_x: f32,
-    step_x: f32,
+    gradient: &Gradient<'_>,
     y_term: f32,
-    start: f32,
-    end: f32,
 ) {
+    let [start, end] = gradient.stops;
+    let center_x = gradient.center[0];
+    let step_x = gradient.step[0];
     for (pixels, chunk_x) in row.chunks_mut(CHUNK).zip((x..).step_by(CHUNK)) {
         let len = pixels.len();
         let p_first = progress_at(chunk_x as f32, center_x, step_x, y_term);
@@ -374,47 +364,21 @@ fn fill_diagonal_translucent(
     x: i32,
     row_sources: &[[Channels; RAMP]; 4],
     row_keeps: &[[u32; RAMP]; 4],
-    center_x: f32,
-    step_x: f32,
+    gradient: &Gradient<'_>,
     y_term: f32,
-    start: f32,
-    end: f32,
 ) {
     if row.len() <= 32 {
-        fill_diagonal_translucent_chunked::<32>(
-            row,
-            x,
-            row_sources,
-            row_keeps,
-            center_x,
-            step_x,
-            y_term,
-            start,
-            end,
-        );
+        fill_diagonal_translucent_chunked::<32>(row, x, row_sources, row_keeps, gradient, y_term);
     } else if row.len() <= 64 {
-        fill_diagonal_translucent_chunked::<64>(
-            row,
-            x,
-            row_sources,
-            row_keeps,
-            center_x,
-            step_x,
-            y_term,
-            start,
-            end,
-        );
+        fill_diagonal_translucent_chunked::<64>(row, x, row_sources, row_keeps, gradient, y_term);
     } else {
         fill_diagonal_translucent_chunked::<CHUNK>(
             row,
             x,
             row_sources,
             row_keeps,
-            center_x,
-            step_x,
+            gradient,
             y_term,
-            start,
-            end,
         );
     }
 }
@@ -425,12 +389,12 @@ fn fill_diagonal_translucent_chunked<const N: usize>(
     x: i32,
     row_sources: &[[Channels; RAMP]; 4],
     row_keeps: &[[u32; RAMP]; 4],
-    center_x: f32,
-    step_x: f32,
+    gradient: &Gradient<'_>,
     y_term: f32,
-    start: f32,
-    end: f32,
 ) {
+    let [start, end] = gradient.stops;
+    let center_x = gradient.center[0];
+    let step_x = gradient.step[0];
     let mut steps = [0; N];
     for (pixels, chunk_x) in row.chunks_mut(N).zip((x..).step_by(N)) {
         let len = pixels.len();

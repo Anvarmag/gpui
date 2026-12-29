@@ -592,11 +592,9 @@ fn place_monochrome_area<'a>(
         return Some(place_uniform_columns(
             tile,
             &uniform,
-            rows,
+            area,
             top,
             height,
-            across,
-            down,
             buffer,
             &mut scratch.rows,
         ));
@@ -708,14 +706,15 @@ fn place_monochrome_area<'a>(
 fn place_uniform_columns<'a, T: Texel>(
     tile: Tile<'_, T>,
     uniform: &UniformColumns,
-    rows: Range<i32>,
+    area: DamageRegion,
     top: f32,
     height: f32,
-    across: usize,
-    down: usize,
     buffer: &'a mut Vec<T>,
     scratch: &mut [Vec<T>; 2],
 ) -> Tile<'a, T> {
+    let rows = area.top..area.bottom;
+    let across = (area.left..area.right).len();
+    let down = rows.len();
     let [above, below] = scratch;
     if above.len() < across {
         above.resize(across, T::default());
@@ -954,7 +953,7 @@ fn place_area_with_scratch<'a, T: Texel>(
         let mut local = [Vec::new(), Vec::new()];
         let scratch = scratch.unwrap_or(&mut local);
         return Some(place_uniform_columns(
-            tile, &uniform, rows, top, height, across, down, buffer, scratch,
+            tile, &uniform, area, top, height, buffer, scratch,
         ));
     }
     if let Some(start) = consecutive_texels(rows.clone(), top, height, tile.height) {
@@ -2175,13 +2174,15 @@ mod tests {
                 for y in area.top..area.bottom {
                     for x in area.left..area.right {
                         let shown = rotated.row((y - area.top) as usize)[(x - area.left) as usize];
-                        if shown == 0 {
-                            continue;
-                        }
                         let fl = x as f32 + 0.5 - tx;
                         let ft = y as f32 + 0.5 - ty;
                         let across = ((yy * fl - xy * ft) / det - bounds.origin.x.0) / bw;
                         let down = ((xx * ft - yx * fl) / det - bounds.origin.y.0) / bh;
+                        let inside = |fraction| (0.01..0.99).contains(&fraction);
+                        if shown == 0 {
+                            assert!(!inside(across) || !inside(down), "missing pixel ({x},{y})");
+                            continue;
+                        }
                         let expected =
                             tile.sample(Position::new(across, width), Position::new(down, height));
                         assert_eq!(
