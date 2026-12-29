@@ -26,6 +26,7 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 const PREFERRED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
+const MAX_TEXT_READ_ATTEMPTS: usize = 4;
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
 /// How many types of an offer count, as many as on X11.
@@ -186,11 +187,10 @@ impl<T: ReceiveData> DataOffer<T> {
                     .iter()
                     .map(String::as_str)
                     .filter(|other| is_utf8_plain_text(other)),
-            );
+            )
+            .filter(|other| seen.insert(*other))
+            .take(MAX_TEXT_READ_ATTEMPTS - 1);
         for other in candidates {
-            if !seen.insert(other) {
-                continue;
-            }
             let Some(other_bytes) = self.read_bytes(connection, other) else {
                 break;
             };

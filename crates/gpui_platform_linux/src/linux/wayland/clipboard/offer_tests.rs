@@ -274,3 +274,33 @@ fn invalid_utf8_retry_stops_immediately_on_stalled_transfer() {
     assert_eq!(requested_mimes, ["text/plain;charset=utf-8", "UTF8_STRING"]);
     assert!(offer.stalled.get());
 }
+
+#[test]
+fn invalid_utf8_limits_distinct_text_transfers() {
+    #[derive(Default)]
+    struct Source(Cell<usize>);
+
+    impl ReceiveData for Source {
+        fn receive_data(&self, _: String, fd: BorrowedFd<'_>) {
+            self.0.set(self.0.get() + 1);
+            File::from(fd.try_clone_to_owned().unwrap())
+                .write_all(&[0xff])
+                .unwrap();
+        }
+    }
+
+    let (client, _server) = UnixStream::pair().unwrap();
+    let connection = Connection::from_socket(client).unwrap();
+    let mut offer = DataOffer::new(Source::default());
+    for i in 0..8 {
+        let mime = format!("text/plain; charset=utf-8; x-id={i}");
+        offer.add_mime_type(mime.clone());
+        offer.add_mime_type(mime);
+    }
+    let preferences = ClipboardImagePreferences::new(&[]);
+    assert_eq!(
+        offer.read_text_or_image(&connection, &preferences),
+        Some(ClipboardItem::new_string("\u{fffd}".into()))
+    );
+    assert_eq!(offer.inner.0.get(), 4);
+}
