@@ -326,6 +326,22 @@ fn copied_files_are_pasted_as_paths_with_their_text() {
 
 #[test]
 #[ignore = "requires an X11 display"]
+fn damaged_utf8_is_pasted_only_without_a_better_encoding() {
+    let _display = DISPLAY.lock();
+    run_app(GraphicalEnvironment::detect(), async |cx| {
+        assert_eq!(
+            paste(cx, &[("UTF8_STRING", b"caf\xe9")]),
+            [ClipboardEntry::from("caf\u{fffd}".to_owned())]
+        );
+        assert_eq!(
+            paste(cx, &[("UTF8_STRING", b"caf\xe9"), ("STRING", b"caf\xe9")]),
+            [ClipboardEntry::from("café".to_owned())]
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires an X11 display"]
 fn text_is_pasted_rather_than_an_image_of_it() {
     let _display = DISPLAY.lock();
     run_app(GraphicalEnvironment::detect(), async |cx| {

@@ -1349,12 +1349,11 @@ fn read_representations(
         // Непригодный ответ на новый вариант MIME не должен мешать вставке через STRING.
         let requested_alias = image.is_none() && !text_formats.contains(&target);
         let is_utf8 = text_formats.utf8.contains(&format) || utf8_aliases.contains(&format);
-        if (requested_alias && format != Atom::from(AtomEnum::STRING) || image.is_none() && is_utf8)
+        if (is_utf8 || requested_alias && format != Atom::from(AtomEnum::STRING))
             && std::str::from_utf8(&bytes).is_err()
         {
-            if is_utf8 {
+            if is_utf8 && image.is_none() {
                 // A terminal can copy bytes of another encoding. They don't spoil the rest.
-                let bytes = String::from_utf8_lossy(&bytes).into_owned().into_bytes();
                 damaged_text.get_or_insert(ClipboardData { bytes, format });
             }
             continue;
@@ -1392,10 +1391,14 @@ fn read_representations(
             None => return Err(Error::ConversionFailure),
         }
     }
-    deferred_text
-        .or(damaged_text)
-        .map(ReadData::Text)
-        .ok_or(Error::ContentNotAvailable)
+    if let Some(data) = deferred_text {
+        return Ok(ReadData::Text(data));
+    }
+    let mut data = damaged_text.ok_or(Error::ContentNotAvailable)?;
+    data.bytes = String::from_utf8_lossy(&data.bytes)
+        .into_owned()
+        .into_bytes();
+    Ok(ReadData::Text(data))
 }
 
 fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>> {
@@ -2631,10 +2634,12 @@ mod tests {
             &[],
             Some(&[utf8]),
             Instant::now() + LONG_TIMEOUT_DUR,
-            |target, _| Ok(ClipboardData {
-                bytes: b"caf\xe9".to_vec(),
-                format: target,
-            }),
+            |target, _| {
+                Ok(ClipboardData {
+                    bytes: b"caf\xe9".to_vec(),
+                    format: target,
+                })
+            },
         )
         .unwrap();
         match result {
@@ -2646,4 +2651,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn damaged_utf8_in_an_image_reply_does_not_hide_valid_text() {
+        let utf8 = 100;
+        let result = read_representations(
+            &[(1, ImageFormat::PNG), (2, ImageFormat::JPEG)],
+            &TextFormats {
+                utf8: &[utf8],
+                fallback: &[],
+            },
+            &[],
+            Some(&[1, 2]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                let bytes = match target {
+                    1 => b"caf\xe9".to_vec(),
+                    2 => "café".as_bytes().to_vec(),
+                    _ => panic!("unexpected target {target}"),
+                };
+                Ok(ClipboardData {
+                    bytes,
+                    format: utf8,
+                })
+            },
+        );
+        let Ok(ReadData::Text(data)) = result else {
+            panic!("expected text");
+        };
+        assert_eq!(data.bytes, "café".as_bytes());
+    }
 }
