@@ -79,7 +79,7 @@ use windows::{
 };
 
 use crate::FontRenderingParams;
-use crate::directx_atlas::DirectXAtlas;
+use crate::directx_atlas::{DirectXAtlas, GlyphUploads};
 use crate::directx_devices::{DirectXDevices, is_software_adapter, max_texture_dimension};
 use crate::directx_renderer::shader_resources::ShaderModule;
 pub(crate) use crate::directx_renderer::shared_shaders::SharedShaders;
@@ -241,6 +241,14 @@ struct DirectComposition {
 }
 
 impl DirectXRendererDevices {
+    fn glyph_uploads(&self) -> GlyphUploads {
+        if self.is_software {
+            GlyphUploads::Direct
+        } else {
+            GlyphUploads::Batched
+        }
+    }
+
     pub(crate) fn new(
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
@@ -440,7 +448,11 @@ impl D3D11Renderer {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Creating DirectX devices")?;
-        let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let atlas = Rc::new(DirectXAtlas::new(
+            &devices.device,
+            &devices.device_context,
+            devices.glyph_uploads(),
+        ));
 
         let resources =
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
@@ -815,8 +827,11 @@ impl D3D11Renderer {
             None
         };
 
-        self.atlas
-            .handle_device_lost(&devices.device, &devices.device_context);
+        self.atlas.handle_device_lost(
+            &devices.device,
+            &devices.device_context,
+            devices.glyph_uploads(),
+        );
 
         if let Some(resources) = &resources {
             // SAFETY: The immediate context and both views use the recovered device.
@@ -1294,7 +1309,21 @@ impl D3D11Renderer {
             .as_ref()
             .context("render target missing")?;
 
-        // A CPU-readable copy of the render target.
+        let (width, height, pixels) = Self::read_texture(device, context, render_target)?;
+        let opaque = background == WindowBackgroundAppearance::Opaque;
+        gpui::bgra_image_from_readback(width, height, pixels, opaque)
+    }
+
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub(crate) fn read_texture(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        render_target: &ID3D11Texture2D,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { render_target.GetDesc(&mut desc) };
         let width = desc.Width;
@@ -1317,9 +1346,14 @@ impl D3D11Renderer {
         let staging = staging.context("creating staging texture")?;
         unsafe { context.CopyResource(&staging, render_target) };
 
+        let pixel_bytes = match desc.Format {
+            DXGI_FORMAT_R8_UNORM => 1,
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => 4,
+            format => anyhow::bail!("unsupported readback format {format:?}"),
+        };
         let row_bytes = usize::try_from(width)
             .ok()
-            .and_then(|width| width.checked_mul(4))
+            .and_then(|width| width.checked_mul(pixel_bytes))
             .context("render target row size overflows usize")?;
         let height_usize =
             usize::try_from(height).context("render target height overflows usize")?;
@@ -1354,8 +1388,7 @@ impl D3D11Renderer {
             }
         }
         drop(_unmap);
-        let opaque = background == WindowBackgroundAppearance::Opaque;
-        gpui::bgra_image_from_readback(width, height, pixels, opaque)
+        Ok((width, height, pixels))
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
