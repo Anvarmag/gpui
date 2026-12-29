@@ -381,6 +381,46 @@ fn isolated_display_modifiers_stay_held_when_the_pointer_enters_and_leaves() {
     assert!(reports.iter().all(|held| *held), "{reports:?}");
 }
 
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_handles_empty_pointer_masks() {
+    let mut display = Display::connect();
+    let window = display.open_window(1);
+    window.input.borrow_mut().clear();
+    let crossing = xinput::EnterEvent {
+        event: window.id,
+        mode: xinput::NotifyMode::NORMAL,
+        ..Default::default()
+    };
+    display
+        .client
+        .handle_event(Event::XinputEnter(crossing.clone()));
+    for (valuator_mask, expected_moves) in [(vec![], 1), (vec![1], 2)] {
+        display
+            .client
+            .handle_event(Event::XinputMotion(xinput::MotionEvent {
+                event: window.id,
+                axisvalues: vec![xinput::Fp3232::default(); valuator_mask.len()],
+                valuator_mask,
+                ..Default::default()
+            }));
+        assert_eq!(window.input.borrow().len(), expected_moves);
+    }
+    display.client.handle_event(Event::XinputLeave(crossing));
+    let input = window.input.borrow();
+    let [
+        PlatformInput::MouseMove(enter),
+        PlatformInput::MouseMove(motion),
+        PlatformInput::MouseExited(leave),
+    ] = input.as_slice()
+    else {
+        panic!("expected an enter, one pointer move and an exit");
+    };
+    assert_eq!(enter.pressed_button, None);
+    assert_eq!(motion.pressed_button, None);
+    assert_eq!(leave.pressed_button, None);
+}
+
 // `hide_cursor_until_mouse_moves` hides the cursor while the user types.
 #[test]
 #[ignore = "requires a private display and input devices"]

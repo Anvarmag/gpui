@@ -2685,7 +2685,11 @@ impl X11Client {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 // Scrolling arrives as a motion as well, on axes of its own.
-                if event.valuator_mask.first().is_some_and(|axes| axes & 3 != 0) {
+                let moves_pointer = event
+                    .valuator_mask
+                    .first()
+                    .is_some_and(|axes| axes & 3 != 0);
+                if moves_pointer {
                     state.restore_cursor_after_hide();
                 }
                 if window.is_blocked() {
@@ -2711,19 +2715,20 @@ impl X11Client {
                         state.xcb_connection.flush().log_err();
                     };
                 }
-                let pressed_button = pressed_button_from_mask(event.button_mask.first().copied().unwrap_or(0));
+                let buttons = event.button_mask.first().copied().unwrap_or(0);
+                let pressed_button = pressed_button_from_mask(buttons);
                 let position =
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 state.pointer = PointerState {
                     position,
                     root: (event.root_x, event.root_y),
-                    buttons: event.button_mask.first().copied().unwrap_or(0),
+                    buttons,
                 };
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
 
-                if event.valuator_mask.first().is_some_and(|axes| axes & 3 != 0) {
+                if moves_pointer {
                     window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
                         position,
                         pressed_button,
@@ -2755,12 +2760,13 @@ impl X11Client {
                     return None;
                 }
                 let position = xinput_event_position(event.event_x, event.event_y, scale_factor);
+                let buttons = event.buttons.first().copied().unwrap_or(0);
                 let left_by_grab = {
                     let mut state = self.0.borrow_mut();
                     state.pointer = PointerState {
                         position,
                         root: (event.root_x, event.root_y),
-                        buttons: event.buttons.first().copied().unwrap_or(0),
+                        buttons,
                     };
                     state.pointer_grabbed.take()
                 };
@@ -2798,7 +2804,7 @@ impl X11Client {
                 }
                 window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
                     position,
-                    pressed_button: pressed_button_from_mask(event.buttons.first().copied().unwrap_or(0)),
+                    pressed_button: pressed_button_from_mask(buttons),
                     modifiers,
                 }));
             }
@@ -3063,7 +3069,8 @@ impl X11Client {
             state.listen_for_releases_of(None);
             (None, state.click.clicks.cancel(modifiers))
         } else {
-            (pressed_button_from_mask(event.buttons.first().copied().unwrap_or(0)), SmallVec::new())
+            let buttons = event.buttons.first().copied().unwrap_or(0);
+            (pressed_button_from_mask(buttons), SmallVec::new())
         };
         drop(state);
 
