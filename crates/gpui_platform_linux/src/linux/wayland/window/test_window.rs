@@ -1530,3 +1530,21 @@ fn suspended_window_skips_redraws_and_keeps_released_buffers_across_configures()
     assert!(window.visibility().is_visible());
     assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
 }
+
+#[test]
+fn resizing_out_of_suspension_does_not_wait_for_a_frame() {
+    let client = TestClient::connect_with_foreground_executor(&[]);
+    let window = client.open_window();
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    window.borrow_mut().presentation = PresentationState::Presented;
+    let resizing = xdg_toplevel::State::Resizing;
+    let suspended = xdg_toplevel::State::Suspended;
+    send_toplevel_configure(&window, 810, 610, &[resizing], 2);
+    send_toplevel_configure(&window, 820, 620, &[resizing, suspended], 3);
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Suspended);
+    assert_eq!(window.content_size(), size(px(820.), px(620.)));
+    send_toplevel_configure(&window, 830, 630, &[resizing], 4);
+    assert!(window.visibility().is_visible());
+    assert_eq!(window.content_size(), size(px(830.), px(630.)));
+    assert_eq!(window.0.frame_loop.get(), FrameLoop::Scheduled);
+}

@@ -1683,6 +1683,7 @@ impl WaylandWindowStatePtr {
             | FrameLoop::RescheduleRequested
             | FrameLoop::PresentationFailed
             | FrameLoop::AwaitingCallback
+            | FrameLoop::CallbackFired(_)
             | FrameLoop::Scheduled
             | FrameLoop::RetryScheduled => {}
         }
@@ -1730,6 +1731,7 @@ impl WaylandWindowStatePtr {
             | FrameLoop::RescheduleRequested
             | FrameLoop::PresentationFailed
             | FrameLoop::AwaitingCallback
+            | FrameLoop::CallbackFired(_)
             | FrameLoop::Scheduled
             | FrameLoop::RetryScheduled
             | FrameLoop::Parked => {}
@@ -1880,6 +1882,7 @@ impl WaylandWindowStatePtr {
                     | FrameLoop::RescheduleRequested => {}
                     FrameLoop::PresentationFailed
                     | FrameLoop::AwaitingCallback
+                    | FrameLoop::CallbackFired(_)
                     | FrameLoop::Scheduled
                     | FrameLoop::RetryScheduled
                     | FrameLoop::Parked => {
@@ -1927,6 +1930,7 @@ impl WaylandWindowStatePtr {
                 | FrameLoop::RescheduleRequested
                 | FrameLoop::PresentationFailed
                 | FrameLoop::AwaitingCallback
+                | FrameLoop::CallbackFired(_)
                 | FrameLoop::Scheduled
                 | FrameLoop::RetryScheduled
                 | FrameLoop::Parked => {
@@ -1985,7 +1989,12 @@ impl WaylandWindowStatePtr {
                 let configure = state.in_progress_configure.take();
                 match configure.or_else(|| state.deferred_configure.take().map(|(_, it)| it)) {
                     // Limit interactive resizes to once per vblank
-                    Some(configure) if configure.resizing && state.resize_throttle => {
+                    Some(configure)
+                        if configure.resizing
+                            && state.resize_throttle
+                            && state.common.visibility.is_visible()
+                            && configure.visibility.is_visible() =>
+                    {
                         state.deferred_configure = Some((serial, configure));
                         return;
                     }
