@@ -1405,7 +1405,6 @@ impl FixedState {
     }
 }
 
-/// Says why a shader is skipped that was compiled, or that failed before.
 fn unbind_shader_resources(
     count: usize,
     mut set: impl FnMut(u32, &[Option<ID3D11ShaderResourceView>]),
@@ -1419,6 +1418,7 @@ fn unbind_shader_resources(
     }
 }
 
+/// Says why a shader is skipped that was compiled, or that failed before.
 fn cant_run(source: &EffectSource, entry_points: EffectEntryPoints) -> String {
     format!("{}: {entry_points:?} can't run", source.label())
 }

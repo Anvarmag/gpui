@@ -218,23 +218,26 @@ struct DirectXRenderPipelines {
     poly_sprites: PipelineState<PolychromeSprite>,
 }
 
-/// Each `VSSetConstantBuffers1` offset must be a multiple of 16 float4 constants (256 bytes).
 const BATCH_PARAM_SLOT_CONSTANTS: u32 = 16;
 const INITIAL_BATCH_PARAM_SLOTS: usize = 16;
 const MAX_BATCH_PARAM_SLOTS: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
-#[repr(C, align(256))]
+#[repr(C)]
 struct BatchParamsSlot {
     start_index: u32,
     _padding: [u32; 63],
 }
 
+const _: () = {
+    assert!(std::mem::align_of::<BatchParamsSlot>() <= 16);
+    assert!(std::mem::size_of::<BatchParamsSlot>() == BATCH_PARAM_SLOT_CONSTANTS as usize * 16);
+};
+
 #[derive(Default)]
 struct BatchParamsTable {
     buffer: Option<ID3D11Buffer>,
     capacity: usize,
-    /// Sorted unique non-zero `batch_start_index` values uploaded for the current frame.
     values: Vec<u32>,
 }
 
@@ -1638,7 +1641,6 @@ impl D3D11Renderer {
             }
             Ok(())
         })();
-        // Release the sprite SRV slot so atlas pages destroyed between frames drop their last GPU ref.
         pass.unbind_sprite_texture(&context);
         #[cfg(test)]
         {
@@ -2350,7 +2352,6 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn draw_range<T>(
         &self,
         pass: &mut RenderPassState,
@@ -2862,7 +2863,6 @@ struct PipelineState<T> {
 }
 
 impl<T> PipelineState<T> {
-    #[expect(clippy::too_many_arguments)]
     fn new(
         device: &ID3D11Device,
         shaders: &SharedShaders,
@@ -2984,7 +2984,6 @@ impl OpaqueQuadPipeline {
 
     /// Draws every quad of `quads[range]`, last first. The vertex shader keeps only opaque
     /// interiors, leaving borders and rounded corners to the quad pass.
-    #[expect(clippy::too_many_arguments)]
     fn draw(
         &self,
         devices: &DirectXRendererDevices,
@@ -3475,7 +3474,9 @@ fn create_immutable_constant_buffer<T>(
     let mut buffer = None;
     // SAFETY: `desc`, `initial`, and `data` live through the call.
     unsafe { device.CreateBuffer(&desc, Some(&initial), Some(&mut buffer)) }?;
-    Ok(buffer)
+    buffer
+        .context("CreateBuffer returned no immutable constant buffer")
+        .map(Some)
 }
 
 #[inline]
@@ -4173,7 +4174,6 @@ mod tests {
                 &mut || {
                     Ok(Some((
                         gpui::size(DevicePixels(8), DevicePixels(8)),
-                        // BGRA green
                         std::borrow::Cow::Owned([0, 255, 0, 255].repeat(8 * 8)),
                     )))
                 },
@@ -4189,14 +4189,8 @@ mod tests {
         };
 
         let mut scene = Scene::default();
-        // Create 10 stacked layers, each with a quad, underline, mono sprite, and poly sprite.
-        // Every layer after layer 0 has non-zero `first_instance` across all 4 primitive types,
-        // and consecutive non-quad batches inside each layer share the same viewport depth and
-        // alpha blend state.
         for layer in 0..10u32 {
             let y = (layer * 12) as f32;
-            // Overlap the previous layer's underline and sprites so GPUI keeps 10 distinct
-            // stacked layers (40 batches total: 10 x [quad, underline, mono sprite, poly sprite]).
             scene.insert_primitive(solid_quad(0.0, y, 96.0, 20.0, gpui::red()));
             scene.insert_primitive(gpui::Underline {
                 order: layer * 4 + 1,
@@ -4242,10 +4236,8 @@ mod tests {
         renderer.render(&scene, TEST_CLEAR_COLOR)?;
         let stats = renderer.last_pass_stats;
         assert_eq!(stats.draw_calls, 40);
-        // All 40 batches share Alpha blend and depth_write=false, so each is bound once.
         assert_eq!(stats.blend_binds, 1);
         assert_eq!(stats.depth_binds, 1);
-        // Inside each layer, underline + mono + poly share one viewport depth; quad switches back.
         assert!(
             stats.viewport_sets <= 20,
             "expected deduplicated viewport depth sets (<= 20 for 40 batches), got {}",
@@ -4262,11 +4254,8 @@ mod tests {
             );
         }
 
-        // Verify the final layer (non-zero first_instance across all 4 primitive types) rendered
-        // accurately to the expected pixels.
         let image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
         let pixel = |x: usize, y: usize| image.pixels()[y * 256 + x];
-        // Layer 9 sits at y = 108..128.
         let q = pixel(8, 116);
         assert!(q[2] > 200 && q[0] < 20, "layer 9 red quad mismatch: {q:?}");
         let u = pixel(28, 122);
@@ -4285,7 +4274,6 @@ mod tests {
             "layer 9 green poly sprite mismatch: {p:?}"
         );
 
-        // Idle release drops the dynamic batch params table and next frame re-renders identically.
         renderer.release_idle_buffers()?;
         assert!(renderer.globals.batch_params_table.buffer.is_none());
         assert_eq!(renderer.globals.batch_params_table.values.capacity(), 0);
@@ -4308,8 +4296,6 @@ mod tests {
             },
         };
         let mut scene = Scene::default();
-        // Emit > MAX_BATCH_PARAM_SLOTS distinct non-zero batch starts by alternating quads and
-        // underlines across 265 layers, with the final underline painted bright green at (16, 16).
         let layers = (MAX_BATCH_PARAM_SLOTS + 9) as u32;
         for layer in 0..layers {
             let color = if layer + 1 == layers {
@@ -4317,7 +4303,6 @@ mod tests {
             } else {
                 gpui::red()
             };
-            // Overlap the underline bounds so each layer stays its own quad + underline batch.
             scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::blue()));
             scene.insert_primitive(gpui::Underline {
                 order: layer * 2 + 1,
