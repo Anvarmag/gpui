@@ -234,7 +234,7 @@ impl<T: ReceiveData> DataOffer<T> {
             })
             .or_else(|| {
                 let damaged_text = damaged_text.filter(|_| !self.stalled.get())?;
-                self.read_encoded_text(connection)
+                self.read_encoded_text_matching(connection, |text| !text.is_empty())
                     .or_else(|| (!self.stalled.get()).then(|| ClipboardItem::from(damaged_text)))
             })
     }
@@ -1131,6 +1131,27 @@ mod tests {
         assert_eq!(
             bad_encoded.read_text_or_image(&connection, &preferences),
             text("na\u{fffd}ve")
+        );
+
+        let mut empty_encoded = DataOffer::new(Source {
+            payloads: &[
+                ("text/plain", b"caf\xe9"),
+                ("text/plain;charset=utf-16le", b""),
+                ("text/plain;charset=iso-8859-1", b"caf\xe9"),
+            ],
+            stall_mime: None,
+            held: Default::default(),
+        });
+        empty_encoded.add_mime_type("text/plain".into());
+        empty_encoded.add_mime_type("text/plain;charset=utf-16le".into());
+        assert_eq!(
+            empty_encoded.read_text_or_image(&connection, &preferences),
+            text("caf\u{fffd}")
+        );
+        empty_encoded.add_mime_type("text/plain;charset=iso-8859-1".into());
+        assert_eq!(
+            empty_encoded.read_text_or_image(&connection, &preferences),
+            text("café")
         );
 
         let mut image_offer = DataOffer::new(Source {

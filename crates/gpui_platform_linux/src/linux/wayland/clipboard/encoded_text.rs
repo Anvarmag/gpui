@@ -125,6 +125,14 @@ fn decode_bytes(bytes: Vec<u8>, encoding: Encoding) -> Option<String> {
 
 impl<T: ReceiveData> DataOffer<T> {
     pub(super) fn read_encoded_text(&self, connection: &Connection) -> Option<ClipboardItem> {
+        self.read_encoded_text_matching(connection, |_| true)
+    }
+
+    pub(super) fn read_encoded_text_matching(
+        &self,
+        connection: &Connection,
+        accept: impl Fn(&str) -> bool,
+    ) -> Option<ClipboardItem> {
         let mut tried = 0u8;
         for mime in &self.mime_types {
             let Some(encoding) = encoding(mime) else {
@@ -136,7 +144,9 @@ impl<T: ReceiveData> DataOffer<T> {
             }
             tried |= bit;
             let bytes = self.read_bytes(connection, mime)?;
-            if let Some(text) = decode_bytes(bytes, encoding) {
+            if let Some(text) = decode_bytes(bytes, encoding)
+                && accept(&text)
+            {
                 return Some(ClipboardItem::new_string(text));
             }
         }
