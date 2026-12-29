@@ -3625,6 +3625,41 @@ mod tests {
     }
 
     #[crate::test]
+    fn moving_within_a_truncated_link_does_not_notify_the_view(cx: &mut TestAppContext) {
+        use futures::{FutureExt as _, StreamExt as _};
+
+        struct View(TextLayout);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let source = "some words before the link";
+                let text = StyledText::new(source);
+                self.0 = text.layout().clone();
+                let link = source.find("link").unwrap()..source.len();
+                div()
+                    .w(px(100.))
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
+                    .child(InteractiveText::new("text", text).on_click(vec![link], |_, _, _| {}))
+            }
+        }
+
+        let (view, mut cx) = cx.add_window_view(|_, _| View(TextLayout::default()));
+        let [first, second] = view.read_with(&cx, |view, _| {
+            let shown = view.0.text();
+            assert!(shown.starts_with('…'));
+            let start = shown.find("link").unwrap();
+            [start, start + 1]
+                .map(|index| view.0.position_for_index(index).unwrap() + point(px(1.), px(1.)))
+        });
+        cx.simulate_mouse_move(first, None, Default::default());
+        cx.run_until_parked_with_frame();
+        let mut notifications = cx.notifications(&view);
+        cx.simulate_mouse_move(second, None, Default::default());
+        assert_eq!(notifications.next().now_or_never(), None);
+    }
+
+    #[crate::test]
     fn interactive_text_maps_truncated_text_to_its_source(cx: &mut TestAppContext) {
         let source = "first and some more words before second";
         let second = source.find("second").unwrap();
