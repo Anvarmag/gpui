@@ -347,51 +347,57 @@ pub(super) fn read_optional(path: &Path) -> Result<Option<String>> {
 }
 
 fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    const MAX_LINKS: usize = 40;
     let mut current = path.to_path_buf();
-    for _ in 0..40 {
+    for depth in 0..=MAX_LINKS {
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
+                if depth == MAX_LINKS {
+                    break;
+                }
                 let target = fs::read_link(&current)?;
-                current = if target.is_absolute() {
-                    target
-                } else {
-                    match current.parent() {
-                        Some(parent) => parent.join(target),
-                        None => target,
-                    }
-                };
+                current.pop();
+                current.push(target);
             }
-            Ok(_) => return Ok(fs::canonicalize(&current).unwrap_or(current)),
+            Ok(_) => return Ok(current),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current),
             Err(error) => return Err(error.into()),
         }
     }
-    Err(anyhow!("too many levels of symbolic links resolving {path:?}"))
+    Err(anyhow!(
+        "too many levels of symbolic links resolving {path:?}"
+    ))
 }
 
 /// The umask removes bits of `mode`.
 pub(super) fn write_atomically(path: &Path, contents: &str, mode: u32) -> Result<()> {
     // A link, as tools for dotfiles make, stays one.
     let target = resolve_write_target(path)?;
-    let path = target.as_path();
-    let parent = path
+    let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| anyhow!("path {path:?} has no parent directory"))?;
-    fs::create_dir_all(parent)?;
+    if target == path {
+        fs::create_dir_all(parent)?;
+    }
 
-    let temp_path = parent.join(format!(".gpui-{}.tmp", std::process::id()));
-    fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(&temp_path)
-        .and_then(|mut file| {
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temp_path, path))
+    let mut options = fs::File::options();
+    options.write(true).create_new(true).mode(mode);
+    let pid = std::process::id();
+    let mut attempt = 0;
+    let (temp_path, mut file) = loop {
+        let temp_path = parent.join(format!(".gpui-{pid}-{attempt}.tmp"));
+        match options.open(&temp_path) {
+            Ok(file) => break (temp_path, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temp_path, &target))
         .inspect_err(|_| {
             let _ = fs::remove_file(&temp_path);
         })?;
@@ -724,6 +730,7 @@ mod tests {
         );
         Ok(())
     }
+
     #[test]
     fn write_atomically_preserves_dangling_relative_symlink() {
         let dir = TempDir::new("dangling-symlink");
@@ -752,4 +759,35 @@ mod tests {
         assert!(a.is_symlink());
     }
 
+    #[test]
+    fn write_atomically_follows_forty_symlinks() -> Result<()> {
+        let dir = TempDir::new("chain");
+        let config = dir.config_home();
+        fs::create_dir_all(&config)?;
+        let mut link = config.join("mimeapps.list");
+        for i in 0..40 {
+            let name = format!("link-{i}");
+            std::os::unix::fs::symlink(&name, &link)?;
+            link = config.join(name);
+        }
+
+        write_atomically(&config.join("mimeapps.list"), "hello", 0o600)?;
+        assert_eq!(fs::read_to_string(link)?, "hello");
+        Ok(())
+    }
+
+    #[test]
+    fn registration_does_not_replace_unread_entries() -> Result<()> {
+        let dir = TempDir::new("missing-parent");
+        let config = dir.config_home();
+        fs::create_dir_all(&config)?;
+        let existing = config.join("entries");
+        fs::write(&existing, "user data")?;
+        std::os::unix::fs::symlink("missing/../entries", config.join("mimeapps.list"))?;
+
+        let result = register_in("tg", None, Path::new("/opt/app"), &dir.data_home(), &config);
+        assert_eq!(fs::read_to_string(existing)?, "user data");
+        assert!(result.is_err());
+        Ok(())
+    }
 }
