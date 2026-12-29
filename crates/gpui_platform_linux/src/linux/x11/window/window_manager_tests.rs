@@ -844,23 +844,38 @@ fn isolated_display_tiled_server_window_keeps_size_when_min_size_grows() {
                 )
                 .await;
 
-            while seen.try_recv().is_ok() {}
+            let wait_for_tiling =
+                async |cx: &mut AsyncApp, seen: &mut UnboundedReceiver<Seen>, tiled: bool| {
+                    loop {
+                        wait_for(Seen::Frame(Decorations::Server), seen).await;
+                        if window.update(cx, |_, window, _| window.is_tiled()).unwrap() == tiled {
+                            break;
+                        }
+                    }
+                };
+            let minimum = || {
+                super::WmSizeHints::get_normal_hints(&manager.0, id)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .unwrap()
+                    .min_size
+            };
+
             manager.set_cardinal(
                 id,
                 "_GTK_EDGE_CONSTRAINTS",
                 &[(1 << 0) | (1 << 4) | (1 << 6)],
             );
-            wait_for(Seen::Frame(Decorations::Server), seen).await;
-            let (is_tiled, _) = window
+            wait_for_tiling(cx, seen, true).await;
+            let is_tiled = window
                 .update(cx, |_, window, _| {
                     let tiled = window.is_tiled();
                     window.set_min_size(Some(size(px(500.), px(400.))));
-                    (tiled, window.bounds().size)
+                    tiled
                 })
                 .unwrap();
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
+            assert_eq!(minimum(), Some((500, 400)));
             let geometry = manager.0.get_geometry(id).unwrap().reply().unwrap();
             assert_eq!(
                 (geometry.width, geometry.height),
@@ -872,17 +887,15 @@ fn isolated_display_tiled_server_window_keeps_size_when_min_size_grows() {
             window
                 .update(cx, |_, window, _| window.set_min_size(None))
                 .unwrap();
-            while seen.try_recv().is_ok() {}
             manager.set_cardinal(id, "_GTK_EDGE_CONSTRAINTS", &[]);
-            wait_for(Seen::Frame(Decorations::Server), seen).await;
+            wait_for_tiling(cx, seen, false).await;
 
             for (state, min_w, min_h) in [
                 ("_NET_WM_STATE_MAXIMIZED_VERT", 520., 420.),
                 ("_NET_WM_STATE_MAXIMIZED_HORZ", 540., 440.),
             ] {
-                while seen.try_recv().is_ok() {}
                 manager.set_atoms(id, "_NET_WM_STATE", &[state]);
-                wait_for(Seen::Frame(Decorations::Server), seen).await;
+                wait_for_tiling(cx, seen, true).await;
                 let is_tiled = window
                     .update(cx, |_, window, _| {
                         let tiled = window.is_tiled();
@@ -890,9 +903,7 @@ fn isolated_display_tiled_server_window_keeps_size_when_min_size_grows() {
                         tiled
                     })
                     .unwrap();
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
+                assert_eq!(minimum(), Some((min_w as i32, min_h as i32)));
                 let geometry = manager.0.get_geometry(id).unwrap().reply().unwrap();
                 assert_eq!(
                     (geometry.width, geometry.height),
@@ -903,9 +914,8 @@ fn isolated_display_tiled_server_window_keeps_size_when_min_size_grows() {
                 window
                     .update(cx, |_, window, _| window.set_min_size(None))
                     .unwrap();
-                while seen.try_recv().is_ok() {}
                 manager.set_atoms(id, "_NET_WM_STATE", &[]);
-                wait_for(Seen::Frame(Decorations::Server), seen).await;
+                wait_for_tiling(cx, seen, false).await;
             }
         },
     );
