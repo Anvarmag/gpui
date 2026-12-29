@@ -22,18 +22,13 @@ pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 /// Unused glyphs and SVGs stay in the atlas until at least this many bytes are added.
 pub(super) const MIN_SPRITE_EVICTION_BYTES: usize = 2 * 1024 * 1024;
 
-/// Controls how aggressively [`Window::evict_unused_sprites`] reclaims glyph and SVG tiles.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SpriteEvictionMode {
-    /// Only evict once newly added glyph and SVG bytes exceed the active-frame threshold.
     OnBudgetExceeded,
-    /// Evict every glyph and SVG not painted in the current visible frame after an idle interval.
     Idle,
-    /// Evict every glyph and SVG owned by this hidden window after its frame outputs are released.
     Hidden,
 }
 
-/// Collects the image parameters still painted by any other open window sharing `sprite_atlas`.
 fn shared_atlas_painted_image_params(
     sprite_atlas: &Rc<dyn PlatformAtlas>,
     cx: &App,
@@ -462,14 +457,14 @@ impl WindowImageAtlasCache {
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[ImageTileKey],
     ) {
-        self.finish_frame_with_protected(sprite_atlas, rendered_painted, &FxHashSet::default());
+        self.finish_frame_with_protected(sprite_atlas, rendered_painted, FxHashSet::default);
     }
 
-    pub(super) fn finish_frame_with_protected(
+    fn finish_frame_with_protected(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
         rendered_painted: &[ImageTileKey],
-        protected_images: &FxHashSet<RenderImageParams>,
+        protected_images: impl FnOnce() -> FxHashSet<RenderImageParams>,
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let used = self.resident_tiles.len();
@@ -515,8 +510,9 @@ impl WindowImageAtlasCache {
             return;
         }
 
+        let protected_images = protected_images();
         let mut texture_groups = FxHashMap::<ImageAllocation, InactiveTextureGroup>::default();
-        self.retain_tiles(sprite_atlas, protected_images, |key, tile, owners| {
+        self.retain_tiles(sprite_atlas, &protected_images, |key, tile, owners| {
             let active = tile.last_used_frame == current_frame;
             if !active
                 && (tile.drop_requested
@@ -939,11 +935,10 @@ impl Window {
     }
 
     pub(super) fn finish_image_atlas_frame(&mut self, cx: &App) {
-        let protected_images = shared_atlas_painted_image_params(&self.sprite_atlas, cx);
         self.image_atlas_cache.finish_frame_with_protected(
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
-            &protected_images,
+            || shared_atlas_painted_image_params(&self.sprite_atlas, cx),
         );
     }
 
@@ -974,9 +969,6 @@ impl Window {
         );
     }
 
-    /// Evicts glyphs and SVGs that the current frame doesn't show. Active frames only run once
-    /// enough bytes were added; idle and hidden passes reclaim everything not painted by this
-    /// window (or any other window sharing the same atlas).
     pub(super) fn evict_unused_sprites(&mut self, mode: SpriteEvictionMode, cx: &mut App) {
         match mode {
             SpriteEvictionMode::OnBudgetExceeded => {
@@ -1054,7 +1046,6 @@ impl Window {
             true
         });
 
-        // The flag also reports a cleared atlas, whose tiles every sharing glyph cache must forget.
         if self.sprite_atlas.take_glyphs_invalidated() {
             self.glyph_cache.clear();
             if has_shared_windows {
@@ -1113,7 +1104,6 @@ impl Window {
                 }
                 self.glyph_cache.added_tile_bytes = 0;
                 self.glyph_cache.has_atlas_sprites = own_kept_sprites > 0;
-                // Allow for as much as is in use, so that a large frame doesn't evict every time.
                 self.glyph_cache.max_added_tile_bytes =
                     own_painted_bytes.max(MIN_SPRITE_EVICTION_BYTES);
             }
@@ -1154,18 +1144,12 @@ impl Window {
                         return true;
                     }
                     window.idle_atlas_eviction.take();
-                    let protected_images =
-                        shared_atlas_painted_image_params(&window.sprite_atlas, cx);
                     let budget = window.image_atlas_cache.max_inactive_bytes;
                     window.image_atlas_cache.max_inactive_bytes = 0;
                     // The first trim matches the last frame's new images, and the second one frees
                     // any spare storage left when no frame follows.
                     window.sprite_atlas.trim_tile_index();
-                    window.image_atlas_cache.finish_frame_with_protected(
-                        window.sprite_atlas.as_ref(),
-                        &window.rendered_frame.painted_images,
-                        &protected_images,
-                    );
+                    window.finish_image_atlas_frame(cx);
                     window.image_atlas_cache.max_inactive_bytes = budget;
                     window.evict_unused_sprites(SpriteEvictionMode::Idle, cx);
                     window.sprite_atlas.trim_tile_index();
@@ -1180,10 +1164,7 @@ impl Window {
     }
 
     pub(super) fn update_hidden_release(&mut self, cx: &App) {
-        let shown = match self.visibility {
-            WindowVisibility::Visible => true,
-            WindowVisibility::Hidden => false,
-        };
+        let shown = self.is_visible();
         let handle = self.handle;
         let mut async_cx = cx.to_async();
         self.hidden_release
@@ -3814,7 +3795,7 @@ mod tests {
                         crate::ElementId::Name("persisted-state".into()),
                         |id, window| {
                             window.with_element_state::<usize, _>(id, |state, _| {
-                                let value = state.unwrap_or(42);
+                                let value = state.unwrap_or_else(|| remembered_state.get() + 42);
                                 remembered_state.set(value);
                                 ((), value)
                             });
@@ -3896,7 +3877,6 @@ mod tests {
         assert!(cx.update(|window, _| window.image_atlas_cache.resident_tiles.is_empty()));
         assert_eq!(atlas.live_counts_by_kind(), (1, 1, 0));
 
-        // Switch to a different glyph & SVG size while staying far below MIN_SPRITE_EVICTION_BYTES.
         view.update(cx, |view, cx| {
             view.glyph_id = Some(GlyphId(2));
             view.svg_name = Some("icon-b.svg".into());
@@ -3913,8 +3893,6 @@ mod tests {
         assert_eq!(atlas.live_counts_by_kind(), (2, 2, 0));
         assert!(before_bytes > 0);
 
-        // Draw #1 armed the 2s timer at frame 1; Draw #2 advanced the frame counter to 2, so the
-        // first 2s tick observes activity and waits one full quiet 2s interval before evicting.
         cx.advance_clock(Duration::from_secs(2));
         assert_eq!(atlas.live_counts_by_kind(), (2, 2, 0));
         cx.advance_clock(Duration::from_secs(2));
@@ -3928,7 +3906,6 @@ mod tests {
             assert_eq!(window.glyph_cache.added_tile_bytes, 0);
         });
 
-        // Staying idle must not wake again or run periodic eviction.
         let remove_calls = atlas.remove_where_calls.get();
         let spare_calls = atlas.release_spare_calls.get();
         assert!(spare_calls >= 1);
@@ -3936,8 +3913,6 @@ mod tests {
         assert_eq!(atlas.remove_where_calls.get(), remove_calls);
         assert_eq!(atlas.release_spare_calls.get(), spare_calls);
 
-        // Navigating to an empty view adds 0 new glyph/SVG bytes, yet idle eviction still reclaims
-        // the previously painted glyph & SVG and shrinks the glyph cache to 0.
         view.update(cx, |view, cx| {
             view.glyph_id = None;
             view.svg_name = None;
@@ -4022,7 +3997,6 @@ mod tests {
         let test_window = test_cx.platform().expect_window(window_handle.into());
         test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
 
-        // Before the 30-second hidden grace period expires, last-frame resources stay intact.
         cx.advance_clock(Duration::from_secs(29));
         assert_eq!(atlas.live_counts_by_kind(), (2, 2, 2));
         cx.update(|window, _| {
@@ -4030,8 +4004,6 @@ mod tests {
             assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 2);
         });
 
-        // At 30 seconds hidden, rendered_frame paint outputs, image/glyph caches, and atlas tiles
-        // are released without waking the platform.
         cx.advance_clock(Duration::from_secs(1));
         assert_eq!(atlas.live_key_count(), 0);
         assert_eq!(atlas.live_bytes(), 0);
@@ -4047,17 +4019,15 @@ mod tests {
             assert!(!window.invalidator.is_dirty());
         });
 
-        // Staying hidden causes zero further wakeups.
         let remove_calls = atlas.remove_where_calls.get();
         let spare_calls = atlas.release_spare_calls.get();
         cx.advance_clock(Duration::from_secs(120));
         assert_eq!(atlas.remove_where_calls.get(), remove_calls);
         assert_eq!(atlas.release_spare_calls.get(), spare_calls);
 
-        // Becoming visible again marks dirty and redraws cleanly with element state intact.
         test_window.simulate_visibility_change(crate::WindowVisibility::Visible);
         assert!(cx.update(|window, _| window.invalidator.is_dirty()));
-        remembered.set(0);
+        remembered.set(1);
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(remembered.get(), 42);
         assert_eq!(atlas.live_counts_by_kind(), (2, 2, 2));
@@ -4112,8 +4082,6 @@ mod tests {
             assert_eq!(window.glyph_cache.entries.len(), 1);
         });
 
-        // Hiding, showing before 30s, then hiding again must restart the full 30s timer rather
-        // than letting the cancelled first timer fire early.
         test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
         cx.advance_clock(Duration::from_secs(20));
         test_window.simulate_visibility_change(crate::WindowVisibility::Visible);
@@ -4159,8 +4127,6 @@ mod tests {
         assert_eq!(atlas.live_key_count(), 0);
         assert!(cx.update(|window, _| window.rendered_frame.scene.polychrome_sprites.is_empty()));
 
-        // Platform asks to present before reporting WindowVisibility::Visible: must redraw, not
-        // present an empty released scene.
         test_window.simulate_frame_request(crate::RequestFrameOptions {
             require_presentation: true,
             ..Default::default()
@@ -4215,9 +4181,6 @@ mod tests {
         let mut cx_a = crate::VisualTestContext::from_window(window_a.into(), &test_cx);
         let mut cx_b = crate::VisualTestContext::from_window(window_b.into(), &test_cx);
 
-        // Draw Window A with shared resources at t=0, then switch Window A to exclusive resources
-        // so shared resources look unused to Window A alone (timer ticks at t=2s -> sees activity
-        // -> fires at t=4s).
         cx_a.update(|window, cx| window.draw(cx).clear(cx));
         view_a.update(&mut cx_a, |view, cx| {
             view.image = Some(only_a_image.clone());
@@ -4227,12 +4190,8 @@ mod tests {
         });
         cx_a.update(|window, cx| window.draw(cx).clear(cx));
 
-        // Advance to t=3s so Window B's draw at t=3s arms Window B's timer for t=5s (strictly
-        // after Window A's idle eviction fires at t=4s).
         cx_a.advance_clock(Duration::from_secs(3));
 
-        // Draw Window B with GlyphId(3) first, then switch Window B to shared GlyphId(1) so
-        // GlyphId(3) remains in Window B's glyph_cache as an unpainted entry.
         cx_b.update(|window, cx| window.draw(cx).clear(cx));
         view_b.update(&mut cx_b, |view, cx| {
             view.glyph_id = Some(GlyphId(1));
@@ -4242,26 +4201,20 @@ mod tests {
         assert_eq!(cx_b.update(|window, _| window.glyph_cache.entries.len()), 2);
         assert_eq!(shared_atlas.live_counts_by_kind(), (3, 2, 2));
 
-        // Advance to t=4s: ONLY Window A's idle eviction runs. It must evict unused GlyphId(3)
-        // (and purge Window B's dangling glyph_cache entry) while keeping shared resources for B.
         cx_a.advance_clock(Duration::from_secs(1));
         assert!(cx_b.update(|window, _| window.has_image_atlas_entry(&shared_image)));
         assert_eq!(shared_atlas.live_counts_by_kind(), (2, 2, 2));
         assert_eq!(cx_b.update(|window, _| window.glyph_cache.entries.len()), 1);
 
-        // Now hide Window A for 30s while Window B stays visible.
         let platform_a = test_cx.platform().expect_window(window_a.into());
         let platform_b = test_cx.platform().expect_window(window_b.into());
         platform_a.simulate_visibility_change(crate::WindowVisibility::Hidden);
         cx_a.advance_clock(Duration::from_secs(30));
 
-        // Window A's exclusive image, glyph, and SVG are evicted, while Window B's shared image,
-        // glyph, and SVG remain intact in the shared atlas.
         assert!(!cx_a.update(|window, _| window.has_image_atlas_entry(&only_a_image)));
         assert!(cx_b.update(|window, _| window.has_image_atlas_entry(&shared_image)));
         assert_eq!(shared_atlas.live_counts_by_kind(), (1, 1, 1));
 
-        // Once Window B also hides for 30s, the remaining shared resources are freed too.
         platform_b.simulate_visibility_change(crate::WindowVisibility::Hidden);
         cx_b.advance_clock(Duration::from_secs(30));
         assert_eq!(shared_atlas.live_key_count(), 0);
@@ -4344,7 +4297,6 @@ mod tests {
         let view = handle.root(&mut test_cx).unwrap();
         let mut cx = crate::VisualTestContext::from_window(handle.into(), &test_cx);
 
-        // Frame 1: busy viewport with 64 glyphs, 12 SVGs, and 4 images (256x256 BGRA each).
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let peak_counts = atlas.live_counts_by_kind();
         let peak_keys = atlas.live_key_count();
@@ -4352,8 +4304,6 @@ mod tests {
         assert_eq!(peak_counts, (64, 12, 4));
         assert_eq!(peak_keys, 80);
 
-        // Frame 2: scroll to a smaller viewport (16 glyphs, 3 SVGs, 1 image) while staying under
-        // the 2 MiB active sprite eviction threshold and 64 MiB inactive image budget.
         view.update(&mut cx, |view, cx| {
             view.glyph_range = 1..17;
             view.svg_range = 0..3;
@@ -4367,7 +4317,6 @@ mod tests {
         assert_eq!(atlas.live_key_count(), peak_keys);
         assert_eq!(atlas.live_bytes(), peak_bytes);
 
-        // Visible idle eviction after one quiet 2s interval drops 60 unused tiles (~75% bytes).
         cx.advance_clock(Duration::from_secs(4));
         let idle_counts = atlas.live_counts_by_kind();
         let idle_keys = atlas.live_key_count();
@@ -4380,7 +4329,6 @@ mod tests {
             assert_eq!(window.image_atlas_cache.resident_tiles.len(), 1);
         });
 
-        // Hiding the window for 30s releases the remaining 20 tiles and frame paint outputs.
         let test_window = test_cx.platform().expect_window(handle.into());
         test_window.simulate_visibility_change(crate::WindowVisibility::Hidden);
         cx.advance_clock(Duration::from_secs(30));

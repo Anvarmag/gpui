@@ -30,7 +30,7 @@ impl TestAppContext {
         if let Some(window) = self.platform().window(window) {
             window.simulate_scheduled_frame();
         }
-        self.update_window(window, |_, window, _| window.render_to_image())?
+        self.update_window(window, |_, window, cx| window.capture_current_frame(cx))?
     }
 }
 
@@ -148,6 +148,43 @@ mod tests {
         cx.quit();
         cx.run_until_parked();
         assert!(quit.get());
+    }
+
+    #[test]
+    fn screenshots_restore_the_scene_of_a_long_hidden_window() {
+        struct Swatch;
+
+        impl Render for Swatch {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::div().size_full().bg(crate::black())
+            }
+        }
+
+        let mut cx = TestAppContext::builder()
+            .with_renderer_factory(|| {
+                Ok(Some(Box::new(TestRenderer {
+                    frame_delivered: Rc::new(Cell::new(true)),
+                })))
+            })
+            .build();
+        let handle = cx
+            .open_headless_window(size(px(10.), px(20.)), |_, app| app.new(|_| Swatch))
+            .unwrap();
+        let mut visual = crate::VisualTestContext::from_window(handle.into(), &cx);
+        let window = visual.platform_window();
+        assert_eq!(visual.update(|window, _| window.painted_quads().len()), 1);
+        window.simulate_visibility_change(crate::WindowVisibility::Hidden);
+        cx.advance_clock(std::time::Duration::from_secs(30));
+        assert!(visual.update(|window, _| window.painted_quads().is_empty()));
+        cx.capture_screenshot(handle.into()).unwrap();
+        assert_eq!(visual.update(|window, _| window.painted_quads().len()), 1);
+        cx.advance_clock(std::time::Duration::from_secs(30));
+        assert!(visual.update(|window, _| window.painted_quads().is_empty()));
+        visual
+            .update(|window, cx| window.capture_screenshot(cx))
+            .unwrap();
+        assert_eq!(visual.update(|window, _| window.painted_quads().len()), 1);
+        cx.quit();
     }
 
     struct BuildingRenderer {

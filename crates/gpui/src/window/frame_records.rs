@@ -1389,7 +1389,6 @@ impl FrameRecords {
         painted
     }
 
-    /// Inserts the atlas tiles that the recorded sprites, including those of reused views, show.
     pub(super) fn collect_painted_tiles(&self, painted: &mut FxHashSet<(AtlasTextureId, TileId)>) {
         painted.extend(
             self.records
@@ -1399,9 +1398,6 @@ impl FrameRecords {
         );
     }
 
-    /// Drops retained paint operations, cached text lines, pooled records, and painted image
-    /// references while preserving element-state ownership and dispatch structure until the next
-    /// full redraw.
     pub(super) fn release_paint_outputs(&mut self) {
         for record in self.records.values_mut() {
             record.painted = false;

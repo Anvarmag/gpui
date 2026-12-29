@@ -1944,7 +1944,6 @@ struct WindowGlyphCache {
     added_tile_bytes: usize,
     /// How many bytes may be added before unused tiles are evicted again.
     max_added_tile_bytes: usize,
-    /// Whether this window may have glyph or SVG tiles resident in `sprite_atlas`.
     has_atlas_sprites: bool,
     /// Goes up when glyphs that were painted before can't be copied: their tiles may be gone, or
     /// they would look different now.
@@ -3794,16 +3793,9 @@ impl Window {
         let visibility = self.platform_window.visibility();
         if self.visibility != visibility {
             self.visibility = visibility;
-            match visibility {
-                WindowVisibility::Visible => {
-                    self.update_hidden_release(cx);
-                    if self.frame_released.get() {
-                        self.refresh();
-                    }
-                }
-                WindowVisibility::Hidden => {
-                    self.update_hidden_release(cx);
-                }
+            self.update_hidden_release(cx);
+            if visibility.is_visible() && self.frame_released.get() {
+                self.refresh();
             }
             #[cfg(feature = "profiler")]
             profiler::journal::record_window_visibility(self.handle.window_id(), visibility);
@@ -4484,15 +4476,30 @@ impl Window {
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
     #[cfg(any(test, feature = "test-support"))]
     pub fn render_to_image(&self) -> anyhow::Result<crate::BgraImage> {
+        anyhow::ensure!(
+            !self.frame_released.get(),
+            "hidden frame released, use capture_screenshot to redraw it"
+        );
         self.platform_window
             .render_to_image(&self.rendered_frame.scene)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn capture_current_frame(
+        &mut self,
+        cx: &mut App,
+    ) -> anyhow::Result<crate::BgraImage> {
+        if self.frame_released.get() {
+            self.draw(cx).clear(cx);
+        }
+        self.render_to_image()
     }
 
     /// Redraws pending changes before capturing the scene of an offscreen window.
     #[cfg(any(test, feature = "test-support"))]
     pub fn capture_screenshot(&mut self, cx: &mut App) -> anyhow::Result<crate::BgraImage> {
         self.draw_if_dirty(cx);
-        self.render_to_image()
+        self.capture_current_frame(cx)
     }
 
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
