@@ -1350,11 +1350,16 @@ impl Effects {
                 self.buffers.len() - 1
             }
         };
+        if let Err(error) =
+            update_padded_f32_buffer(context, &self.buffers[index].buffer, bytes, values)
+        {
+            self.buffers.swap_remove(index);
+            return Err(error);
+        }
         let pooled = &mut self.buffers[index];
         pooled.in_use = true;
         pooled.used_this_frame = true;
         pooled.last_frame = frame;
-        update_padded_f32_buffer(context, &pooled.buffer, bytes, values)?;
         pooled.remember(values, cacheable);
         #[cfg(test)]
         {
