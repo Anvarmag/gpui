@@ -257,15 +257,17 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 /// The name of another file with the same name, `a (2).txt`.
 fn numbered(path: &Path, number: usize) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = path.extension().map(|it| it.to_string_lossy());
+    let digits = number.ilog10() as usize + 1;
+    let available = MAX_FILE_NAME_BYTES - " ()".len() - digits;
+    let extension = path
+        .extension()
+        .map(|it| it.to_string_lossy())
+        .filter(|it| it.len() + 1 < available);
     let dot = if extension.is_some() { "." } else { "" };
     let extension = extension.unwrap_or_default();
-    let mut suffix = format!(" ({number}){dot}{extension}");
-    if suffix.len() >= MAX_FILE_NAME_BYTES {
-        suffix = format!(" ({number})");
-    }
-    let keep = stem.floor_char_boundary(MAX_FILE_NAME_BYTES.saturating_sub(suffix.len()));
-    path.with_file_name(format!("{}{suffix}", &stem[..keep]))
+    let keep = stem.floor_char_boundary(available - dot.len() - extension.len());
+    let stem = &stem[..keep];
+    path.with_file_name(format!("{stem} ({number}){dot}{extension}"))
 }
 
 /// The path that the source gave a file, which can't lead out of the folder.
@@ -280,8 +282,6 @@ fn relative_path(name: &str, is_windows: bool) -> Option<PathBuf> {
 
 /// The name without what a file system refuses or understands as something else than a name.
 fn file_name(name: &str, is_windows: bool) -> Option<String> {
-    const LONGEST: usize = MAX_FILE_NAME_BYTES;
-
     let is_reserved = |it: char| it.is_control() || is_windows && r#"<>:"|?*"#.contains(it);
     let mut name = name.replace(is_reserved, "_");
     if is_windows {
@@ -302,7 +302,7 @@ fn file_name(name: &str, is_windows: bool) -> Option<String> {
     if name.is_empty() || name == "." || name == ".." {
         return None;
     }
-    if name.len() > LONGEST {
+    if name.len() > MAX_FILE_NAME_BYTES {
         let extension = Path::new(&name).extension().and_then(|it| it.to_str());
         let extension = extension.map(|it| format!(".{it}")).unwrap_or_default();
         let extension = if extension.len() < 32 {
@@ -310,7 +310,7 @@ fn file_name(name: &str, is_windows: bool) -> Option<String> {
         } else {
             String::new()
         };
-        name.truncate(name.floor_char_boundary(LONGEST - extension.len()));
+        name.truncate(name.floor_char_boundary(MAX_FILE_NAME_BYTES - extension.len()));
         name.push_str(&extension);
     }
     Some(name)
@@ -525,11 +525,33 @@ mod tests {
         assert_eq!(name.len(), MAX_FILE_NAME_BYTES);
         assert!(name.ends_with(" (2).txt"));
 
-        let utf8_name = format!("{}.txt", "я".repeat(125)); // 250 + 4 = 254 bytes
+        let utf8_name = format!("{}.txt", "я".repeat(125));
         let duplicate_utf8 = numbered(Path::new(&utf8_name), 12);
         let utf8_file = duplicate_utf8.file_name().unwrap().to_str().unwrap();
         assert!(utf8_file.len() <= MAX_FILE_NAME_BYTES);
         assert!(utf8_file.ends_with(" (12).txt"));
     }
 
+    #[test]
+    fn long_duplicate_names_can_be_written() {
+        let parent = Parent::new();
+        for (name, expected) in [
+            (
+                format!("{}.txt", "a".repeat(251)),
+                format!("{} (2).txt", "a".repeat(247)),
+            ),
+            (
+                format!("{}.txt", "я".repeat(125)),
+                format!("{} (2).txt", "я".repeat(123)),
+            ),
+            (format!("a.{}", "b".repeat(253)), "a (2)".to_owned()),
+        ] {
+            let files = parent.promise(&[&name, &name]);
+            files.create_folder().unwrap();
+            write(&files, 0, b"first");
+            write(&files, 1, b"second");
+            assert_eq!(names(&files.paths()), [name.as_str(), expected.as_str()]);
+            assert!(files.is_written());
+        }
+    }
 }
