@@ -85,40 +85,38 @@ impl PromisedFiles {
         let mut files = Vec::<Option<(PathBuf, bool)>>::new();
         // The number that the next file with the same name gets.
         let mut taken = HashMap::<String, usize>::new();
-        let mut taken_files = HashSet::<String>::new();
-        let mut taken_dirs = HashSet::<String>::new();
         let key = |path: &Path| path.to_string_lossy().to_lowercase();
         for PromisedFile { name, is_directory } in offered.into_iter().take(Self::MAX_FILES) {
-            let path = relative_path(&name, cfg!(windows)).and_then(|path| {
-                let ancestor_is_file = path.ancestors().skip(1).any(|ancestor| {
-                    !ancestor.as_os_str().is_empty() && taken_files.contains(&key(ancestor))
-                });
-                if ancestor_is_file {
-                    return None;
-                }
-                // Two attachments of a mail can have the same name, or collide with a directory path.
-                let mut free = path.clone();
-                while taken_files.contains(&key(&free))
-                    || (!is_directory && taken_dirs.contains(&key(&free)))
-                {
-                    let number = taken.entry(key(&path)).or_insert(2);
-                    free = numbered(&path, *number);
-                    *number += 1;
-                }
-                taken.entry(key(&free)).or_insert(2);
-                for ancestor in free.ancestors().skip(1) {
-                    if !ancestor.as_os_str().is_empty() {
-                        taken_dirs.insert(key(ancestor));
+            let path = relative_path(&name, cfg!(windows));
+            if let Some(path) = &path {
+                for folder in path.ancestors().skip(usize::from(!is_directory)) {
+                    if folder.as_os_str().is_empty() || taken.insert(key(folder), 2).is_some() {
+                        break;
                     }
                 }
-                if is_directory {
-                    taken_dirs.insert(key(&free));
-                } else {
-                    taken_files.insert(key(&free));
-                }
-                Some(free)
-            });
+            }
             files.push(path.map(|path| (path, is_directory)));
+        }
+        for (path, is_directory) in files.iter_mut().flatten() {
+            if *is_directory {
+                continue;
+            }
+            let original = key(path);
+            if let Some(mut number) = taken.get(&original).copied() {
+                loop {
+                    let free = numbered(path, number);
+                    number += 1;
+                    if let std::collections::hash_map::Entry::Vacant(slot) = taken.entry(key(&free))
+                    {
+                        slot.insert(2);
+                        taken.insert(original, number);
+                        *path = free;
+                        break;
+                    }
+                }
+            } else {
+                taken.insert(original, 2);
+            }
         }
         files.iter().any(Option::is_some).then(|| Self {
             folder: parent.join(format!("{FOLDER_PREFIX}{}", Uuid::new_v4())),
@@ -577,31 +575,61 @@ mod tests {
 
     #[test]
     fn file_and_directory_or_ancestor_collisions_are_handled() {
-        let dir = std::env::temp_dir().join(format!("gpui-promised-collision-{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        let promised = PromisedFiles::new_in(
-            &dir,
-            [
-                PromisedFile { name: "foo".into(), is_directory: false },
-                PromisedFile { name: "foo/bar.txt".into(), is_directory: false },
-                PromisedFile { name: "baz/qux.txt".into(), is_directory: false },
-                PromisedFile { name: "baz".into(), is_directory: false },
-                PromisedFile { name: "dup".into(), is_directory: false },
-                PromisedFile { name: "dup".into(), is_directory: true },
-            ],
-        )
-        .unwrap();
-        assert!(promised.files[0].is_some());
-        assert!(promised.files[1].is_none()); // ancestor "foo" is already a file
-        assert!(promised.files[2].is_some());
-        assert_eq!(promised.files[3].as_ref().unwrap().0, PathBuf::from("baz (2)"));
-        assert!(promised.files[4].is_some());
-        assert_eq!(promised.files[5].as_ref().unwrap().0, PathBuf::from("dup (2)"));
+        let parent = Parent::new();
+        let promised = parent.promise(&[
+            "foo",
+            "foo/bar.txt",
+            "baz/qux.txt",
+            "baz",
+            "dup",
+            "dup/",
+            "foo (2)/sub/item",
+            "FOO",
+            "dup/child",
+            "baz/qux.txt",
+        ]);
         promised.create_folder().unwrap();
-        for i in [0, 2, 3, 4, 5] {
-            promised.create_file(i).unwrap();
+        let expected = [
+            "foo (3)",
+            "foo/bar.txt",
+            "baz/qux.txt",
+            "baz (2)",
+            "dup (2)",
+            "dup",
+            "foo (2)/sub/item",
+            "FOO (4)",
+            "dup/child",
+            "baz/qux (2).txt",
+        ];
+        for (index, name) in expected.iter().enumerate() {
+            let is_directory = index == 5;
+            assert_eq!(
+                promised.files[index],
+                Some((PathBuf::from(name), is_directory))
+            );
+            if is_directory {
+                assert!(promised.create_file(index).unwrap().is_none());
+                assert!(promised.folder().join(name).is_dir());
+            } else {
+                write(&promised, index, &[index as u8]);
+            }
         }
-        let _ = fs::remove_dir_all(&dir);
+        assert!(promised.is_written());
+        let folder = promised.folder().to_owned();
+        let events = promised.deliver(Point::default());
+        let [FileDropEvent::PromiseSubmit { paths, .. }] = &events[..] else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(
+            names(paths),
+            [
+                "foo (3)", "foo", "baz", "baz (2)", "dup (2)", "dup", "foo (2)", "FOO (4)"
+            ]
+        );
+        for (index, name) in expected.iter().enumerate() {
+            if index != 5 {
+                assert_eq!(fs::read(folder.join(name)).unwrap(), [index as u8]);
+            }
+        }
     }
-
 }
