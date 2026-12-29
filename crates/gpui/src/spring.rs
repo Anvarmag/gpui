@@ -961,8 +961,14 @@ mod tests {
     fn interpolate_returns_exact_endpoints() {
         assert_eq!(f32::interpolate(16_777_216.0, -1.0, 0.0), 16_777_216.0);
         assert_eq!(f32::interpolate(16_777_216.0, -1.0, 1.0), -1.0);
-        assert_eq!(Pixels::interpolate(crate::px(16_777_216.0), crate::px(-1.0), 1.0), crate::px(-1.0));
-        assert_eq!(Rems::interpolate(crate::rems(16_777_216.0), crate::rems(-1.0), 1.0), crate::rems(-1.0));
+        assert_eq!(
+            Pixels::interpolate(crate::px(16_777_216.0), crate::px(-1.0), 1.0),
+            crate::px(-1.0)
+        );
+        assert_eq!(
+            Rems::interpolate(crate::rems(16_777_216.0), crate::rems(-1.0), 1.0),
+            crate::rems(-1.0)
+        );
         assert_eq!(f32::interpolate(0.0, 10.0, 0.5), 5.0);
         assert_eq!(f32::interpolate(0.0, 10.0, 1.5), 15.0);
     }
