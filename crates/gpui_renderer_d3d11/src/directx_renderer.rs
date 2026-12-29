@@ -2467,7 +2467,6 @@ fn create_direct_composition(
     Ok(Some(composition))
 }
 
-/// The color a window's frame starts from before the scene is drawn.
 fn trim_dxgi_device(device: &ID3D11Device) {
     if let Ok(dxgi_device) = device.cast::<IDXGIDevice3>() {
         // SAFETY: `dxgi_device` is a live DXGI 1.3 device interface backed by `device`.
@@ -2475,6 +2474,7 @@ fn trim_dxgi_device(device: &ID3D11Device) {
     }
 }
 
+/// The color a window's frame starts from before the scene is drawn.
 fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
     match background_appearance {
         WindowBackgroundAppearance::Opaque => [1.0f32; 4],

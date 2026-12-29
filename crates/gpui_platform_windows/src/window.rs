@@ -168,22 +168,23 @@ const IDLE_BUFFER_RELEASE_DELAY: Duration = Duration::from_secs(30);
 struct IdleBufferRelease {
     generation: Rc<Cell<u64>>,
     armed: Rc<Cell<bool>>,
-    task: Option<Task<()>>,
+    task: Option<Task<bool>>,
 }
 
 impl IdleBufferRelease {
-    fn note_presented(
-        &mut self,
-        executor: &ForegroundExecutor,
-        delay: Duration,
-        release: impl Future<Output = ()> + 'static,
-    ) {
+    fn note_presented(&mut self, window: &Rc<WindowsWindowInner>) {
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
-        if self.armed.get() {
+        if self.armed.get() || !window.visibility().is_visible() {
             return;
         }
         self.armed.set(true);
+        let weak_window = Rc::downgrade(window);
+        let executor = &window.resources.executor;
+        #[cfg(test)]
+        let delay = window.state.idle_buffer_release_delay.get();
+        #[cfg(not(test))]
+        let delay = IDLE_BUFFER_RELEASE_DELAY;
         let background = executor.background_executor();
         let shared_generation = self.generation.clone();
         let armed = self.armed.clone();
@@ -198,7 +199,22 @@ impl IdleBufferRelease {
                 observed = current;
             }
             armed.set(false);
-            release.await;
+            while let Some(window) = weak_window.upgrade() {
+                if window.destroyed.get()
+                    || !window.visibility().is_visible()
+                    || window.state.buffer_release.borrow().is_hidden()
+                {
+                    return false;
+                }
+                if let Some(_draw) = window.resources.draw_coordinator.try_begin_draw()
+                    && let Ok(mut renderer) = window.state.renderer.try_borrow_mut()
+                {
+                    return renderer.release_idle_buffers().log_err().is_some();
+                }
+                drop(window);
+                background.timer(Duration::from_secs(1)).await;
+            }
+            false
         }));
     }
 
@@ -685,39 +701,6 @@ impl WindowsWindowInner {
         self.resources.registry.remove(self.hwnd);
         self.state.buffer_release.take();
         self.state.idle_buffer_release.take();
-    }
-
-    fn schedule_idle_buffer_release(self: &Rc<Self>) {
-        let weak_window = Rc::downgrade(self);
-        let executor = &self.resources.executor;
-        let background = executor.background_executor();
-        let release = async move {
-            while let Some(window) = weak_window.upgrade() {
-                if window.destroyed.get()
-                    || !window.visibility().is_visible()
-                    || window.state.buffer_release.borrow().is_hidden()
-                {
-                    return;
-                }
-                if let Some(_draw) = window.resources.draw_coordinator.try_begin_draw()
-                    && let Ok(mut renderer) = window.state.renderer.try_borrow_mut()
-                {
-                    renderer.release_idle_buffers().log_err();
-                    return;
-                }
-                // Let a draw on the shared D3D11 context finish first.
-                drop(window);
-                background.timer(Duration::from_secs(1)).await;
-            }
-        };
-        #[cfg(test)]
-        let delay = self.state.idle_buffer_release_delay.get();
-        #[cfg(not(test))]
-        let delay = IDLE_BUFFER_RELEASE_DELAY;
-        self.state
-            .idle_buffer_release
-            .borrow_mut()
-            .note_presented(executor, delay, release);
     }
 
     /// Whether the window is being presented: shown and not minimized, on a
@@ -1815,7 +1798,8 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
-        if self.state.renderer.borrow().holds_frame() {
+        let held = self.state.renderer.borrow().holds_frame();
+        if held {
             // GPUI may have drawn on its own, so leave the redraw to the next frame at the latest.
             self.state.force_render_pending.set(true);
         }
@@ -1826,8 +1810,11 @@ impl PlatformWindow for WindowsWindow {
         if self.state.renderer.borrow().defers_frame() {
             return gpui::DrawOutcome::Deferred;
         }
-        if !self.state.renderer.borrow().holds_frame() && self.inner.visibility().is_visible() {
-            self.inner.schedule_idle_buffer_release();
+        if !held && !self.state.buffer_release.borrow().is_hidden() {
+            self.state
+                .idle_buffer_release
+                .borrow_mut()
+                .note_presented(&self.inner);
         }
         gpui::DrawOutcome::Presented
     }
@@ -3651,23 +3638,20 @@ pub(crate) mod tests {
             platform.clone(),
             WindowBounds::Windowed,
             None,
-            async move |cx, hwnd, _| {
+            async move |_, hwnd, _| {
                 let inner = platform.window_for_test(hwnd).context("missing window")?;
                 inner.state.callbacks.request_frame.take();
                 inner.state.callbacks.resize.take();
-                inner
-                    .state
-                    .idle_buffer_release_delay
-                    .set(Duration::from_millis(30));
+                let _worker = platform.install_vsync_for_test();
+                inner.resources.registry.set_display_on(true);
+                inner.resources.registry.set_session_locked(false);
+                inner.state.idle_buffer_release_delay.set(Duration::ZERO);
 
                 // SAFETY: The test owns this live HWND on its UI thread.
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWNA);
                 }
-                // Let queued show/presentability messages settle before presenting.
-                cx.background_executor()
-                    .timer(Duration::from_millis(20))
-                    .await;
+                ensure!(inner.visibility().is_visible());
 
                 let window = ManuallyDrop::new(super::WindowsWindow {
                     inner: inner.clone(),
@@ -3688,10 +3672,14 @@ pub(crate) mod tests {
                     "presenting on a visible window should arm idle buffer release"
                 );
 
-                // Wait for the idle release task to fire while the window stays visible.
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
+                let release = inner
+                    .state
+                    .idle_buffer_release
+                    .borrow_mut()
+                    .task
+                    .take()
+                    .context("missing idle release task")?;
+                ensure!(release.await, "idle buffer release did not run");
                 ensure!(
                     !inner.state.idle_buffer_release.borrow().is_armed(),
                     "idle buffer release timer should disarm after firing"
