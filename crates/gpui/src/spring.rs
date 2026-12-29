@@ -996,5 +996,4 @@ mod tests {
         assert_eq!(a.canonical(), b.canonical());
         assert!(b.settle_time(SpringState::default(), 1., 0.001) < Duration::MAX);
     }
-
 }
