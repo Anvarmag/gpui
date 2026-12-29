@@ -267,7 +267,9 @@ fn unescape_xml_attr(value: &str) -> String {
                     .or_else(|| {
                         entity
                             .strip_prefix('#')
-                            .filter(|dec| !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
+                            .filter(|dec| {
+                                !dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit())
+                            })
                             .and_then(|dec| dec.parse::<u32>().ok())
                     })
                     .and_then(char::from_u32);
@@ -1361,5 +1363,4 @@ mod tests {
         assert_eq!(unescape_xml_attr("&#x+41;"), "&#x+41;");
         assert_eq!(unescape_xml_attr("&#X41;"), "&#X41;");
     }
-
 }
