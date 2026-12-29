@@ -36,15 +36,10 @@ use crate::platform::shell_path;
 
 pub(crate) mod promised_files;
 
-/// The most formats read from a single clipboard offer.
 const MAX_CLIPBOARD_FORMATS: usize = 256;
-/// The most bytes read from `CF_UNICODETEXT`.
 const MAX_CLIPBOARD_TEXT_BYTES: usize = ExternalContent::MAX_BYTES;
-/// The most bytes read from `CLIPBOARD_METADATA_FORMAT`.
 const MAX_CLIPBOARD_METADATA_BYTES: usize = 1 << 20;
-/// The most files read from a `CF_HDROP` (`DROPFILES`) list.
 const MAX_DROP_FILES: usize = 65_536;
-/// The longest path read from a `CF_HDROP` (`DROPFILES`) entry (Windows extended-length limit).
 const MAX_DROP_PATH_UNITS: usize = 32_768;
 
 static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
@@ -458,13 +453,20 @@ fn enumerate_clipboard_formats(
 /// Reads the names of a `DROPFILES` block in one pass. `DragQueryFileW` walks the list from its
 /// start for each name, so tens of thousands of files froze the window for seconds.
 fn drop_file_names(block: &[u8], f: impl FnMut(OsString)) {
-    drop_file_names_with_limits(block, MAX_DROP_FILES, MAX_DROP_PATH_UNITS, f);
+    drop_file_names_with_limits(
+        block,
+        MAX_DROP_FILES,
+        MAX_DROP_PATH_UNITS,
+        ExternalContent::MAX_BYTES,
+        f,
+    );
 }
 
 fn drop_file_names_with_limits(
     block: &[u8],
     max_files: usize,
     max_path_units: usize,
+    max_list_bytes: usize,
     mut f: impl FnMut(OsString),
 ) {
     let header_size = std::mem::size_of::<DROPFILES>();
@@ -479,21 +481,28 @@ fn drop_file_names_with_limits(
     let Some(list) = block.get(offset..).filter(|_| offset >= header_size) else {
         return;
     };
-    let mut emitted = 0usize;
+    if max_files == 0 {
+        return;
+    }
+    let list = &list[..list.len().min(max_list_bytes)];
     // An empty name ends the list, and a name that the block cuts off is left out.
     if wide != 0 {
+        let mut emitted = 0usize;
         let mut current = Vec::new();
         for word in list
             .chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         {
             if word == 0 {
-                if current.is_empty() || emitted >= max_files {
+                if current.is_empty() {
                     return;
                 }
                 f(OsString::from_wide(&current));
-                current.clear();
                 emitted += 1;
+                if emitted == max_files {
+                    return;
+                }
+                current.clear();
             } else {
                 if current.len() >= max_path_units {
                     return;
@@ -503,19 +512,20 @@ fn drop_file_names_with_limits(
         }
     } else {
         let max_ansi_bytes = max_path_units.saturating_mul(4);
-        for name in list.split_inclusive(|byte| *byte == 0) {
-            match name.split_last() {
-                Some((0, name)) if !name.is_empty() => {
-                    if emitted >= max_files || name.len() > max_ansi_bytes {
-                        return;
-                    }
-                    if let Some(name) = ansi_name(name, max_path_units) {
-                        f(name);
-                        emitted += 1;
-                    }
-                }
-                _ => return,
+        let mut remaining = list;
+        for _ in 0..max_files {
+            let scan = &remaining[..remaining.len().min(max_ansi_bytes.saturating_add(1))];
+            let Some(end) = scan.iter().position(|byte| *byte == 0) else {
+                return;
+            };
+            if end == 0 {
+                return;
             }
+            let Some(name) = ansi_name(&remaining[..end], max_path_units) else {
+                return;
+            };
+            f(name);
+            remaining = &remaining[end + 1..];
         }
     }
 }
@@ -612,25 +622,16 @@ pub(crate) fn utf16_text(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&words)
 }
 
-/// Decodes UTF-16LE text up to its NUL terminator, returning `None` if the text exceeds
-/// `max_bytes` bytes before allocating.
 fn utf16_text_with_limit(bytes: &[u8], max_bytes: usize) -> Option<String> {
     let max_units = max_bytes / 2;
-    let mut units = 0usize;
-    for pair in bytes.chunks_exact(2) {
-        if u16::from_le_bytes([pair[0], pair[1]]) == 0 {
-            break;
-        }
-        units += 1;
-        if units > max_units {
-            return None;
-        }
+    if bytes.len() / 2 <= max_units {
+        return Some(utf16_text(bytes));
     }
-    let mut wide = Vec::with_capacity(units);
-    for pair in bytes.chunks_exact(2).take(units) {
-        wide.push(u16::from_le_bytes([pair[0], pair[1]]));
-    }
-    Some(String::from_utf16_lossy(&wide))
+    let units = bytes
+        .chunks_exact(2)
+        .take(max_units + 1)
+        .position(|pair| pair == [0, 0])?;
+    Some(utf16_text(&bytes[..units * 2]))
 }
 
 fn prepare_string(item: &ClipboardString, formats: &mut Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {
@@ -1958,7 +1959,6 @@ mod tests {
     #[test]
     fn utf16_text_with_limit_rejects_oversized_and_accepts_padded_blocks() {
         let mut bytes: Vec<u8> = "hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        // Trailing bytes after the NUL terminator do not count toward the string length.
         bytes.extend(std::iter::repeat_n(0x41u8, 64));
         assert_eq!(utf16_text_with_limit(&bytes, 4).as_deref(), Some("hi"));
         assert_eq!(utf16_text_with_limit(&bytes, 2), None);
@@ -1984,13 +1984,17 @@ mod tests {
         };
         let block = wide_list(&["a.txt", "b.txt", "c.txt", "d.txt"]);
         let mut limited = Vec::new();
-        drop_file_names_with_limits(&block, 2, 16, |name| limited.push(name));
+        drop_file_names_with_limits(&block, 2, 16, ExternalContent::MAX_BYTES, |name| {
+            limited.push(name)
+        });
         assert_eq!(limited, ["a.txt", "b.txt"]);
 
         let long = "x".repeat(20);
         let long_block = wide_list(&["ok.txt", &long, "after.txt"]);
         let mut bounded_path = Vec::new();
-        drop_file_names_with_limits(&long_block, 10, 16, |name| bounded_path.push(name));
+        drop_file_names_with_limits(&long_block, 10, 16, ExternalContent::MAX_BYTES, |name| {
+            bounded_path.push(name)
+        });
         assert_eq!(bounded_path, ["ok.txt"]);
 
         let mut ansi_raw = Vec::new();
@@ -2001,7 +2005,36 @@ mod tests {
         ansi_raw.push(0);
         let ansi_block = drop_block(false, &ansi_raw);
         let mut ansi_limited = Vec::new();
-        drop_file_names_with_limits(&ansi_block, 2, 16, |name| ansi_limited.push(name));
+        drop_file_names_with_limits(&ansi_block, 2, 16, ExternalContent::MAX_BYTES, |name| {
+            ansi_limited.push(name)
+        });
         assert_eq!(ansi_limited, ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn drop_file_names_keeps_only_complete_paths_within_the_byte_limit() {
+        let wide: Vec<_> = "ab\0cd\0\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for (block, limit) in [
+            (drop_block(true, &wide), 12),
+            (drop_block(false, b"ab\0cd\0\0"), 6),
+        ] {
+            let mut names = Vec::new();
+            drop_file_names_with_limits(&block, 10, 2, limit - 1, |name| names.push(name));
+            assert_eq!(names, ["ab"]);
+            names.clear();
+            drop_file_names_with_limits(&block, 10, 2, limit, |name| names.push(name));
+            assert_eq!(names, ["ab", "cd"]);
+        }
+    }
+
+    #[test]
+    fn ansi_drop_stops_at_an_oversized_path() {
+        let block = drop_block(false, b"ab\0cde\0fg\0\0");
+        let mut names = Vec::new();
+        drop_file_names_with_limits(&block, 10, 2, 32, |name| names.push(name));
+        assert_eq!(names, ["ab"]);
     }
 }

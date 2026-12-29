@@ -2870,14 +2870,12 @@ fn read_ime_composition(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<
     })
 }
 
-/// Maximum bytes allocated for an IME composition or result string from `ImmGetCompositionStringW`.
 const MAX_IME_COMPOSITION_BYTES: usize = 1 << 20;
 
 /// Asks `read` for a size in bytes, then calls it again with a buffer of that size.
 ///
 /// `read` returns what `ImmGetCompositionStringW` does: a number of bytes, or a negative
-/// `IMM_ERROR_*` code, for which this returns `None`. Sizes exceeding
-/// [`MAX_IME_COMPOSITION_BYTES`] are rejected before allocating.
+/// `IMM_ERROR_*` code, for which this returns `None`.
 fn read_sized(read: impl FnMut(Option<&mut [u8]>) -> i32) -> Option<Vec<u8>> {
     read_sized_with_limit(MAX_IME_COMPOSITION_BYTES, read)
 }
