@@ -32,7 +32,8 @@ use windows::{
                 Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
                 FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
                 IFileOpenDialog, IFileSaveDialog, IShellItem, PathCchStripPrefix,
-                SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+                SHCreateItemFromParsingName, SHELLFLAGSTATE, SHGetSettings, SIGDN_FILESYSPATH,
+                SSF_SHOWEXTENSIONS,
             },
             WindowsAndMessaging::*,
         },
@@ -255,10 +256,21 @@ fn set_suggested_name(dialog: &IFileSaveDialog, name: &str) -> Result<()> {
         !name.contains('\0'),
         "The suggested file name contains a NUL"
     );
-    // SAFETY: SetFileName copies the supplied null-terminated string.
-    unsafe { dialog.SetFileName(&HSTRING::from(name)) }
-        .context("failed to set file name")
-        .log_err();
+    // SAFETY: SetFileName and SetDefaultExtension copy the supplied null-terminated strings.
+    unsafe {
+        dialog
+            .SetFileName(&HSTRING::from(name))
+            .context("failed to set file name")
+            .log_err();
+        // Only set a default extension when Windows hides extensions; when they are
+        // shown, typing "Makefile" over "a.rs" must stay "Makefile".
+        if let Some(extension) = hidden_extension(name) {
+            dialog
+                .SetDefaultExtension(&HSTRING::from(extension))
+                .context("failed to set default extension")
+                .log_err();
+        }
+    }
     Ok(())
 }
 
@@ -384,6 +396,19 @@ fn set_dialog_folder(dialog: &IFileSaveDialog, directory: &Path) -> Result<()> {
     };
     // SAFETY: Both COM objects belong to this dialog thread.
     unsafe { dialog.SetFolder(&path_item) }.context("failed to set dialog folder")
+}
+
+fn hidden_extension(suggested_name: &str) -> Option<&str> {
+    let extension = Path::new(suggested_name).extension()?.to_str()?;
+    if extension.is_empty() || extension.contains('\0') {
+        return None;
+    }
+    let mut state = SHELLFLAGSTATE::default();
+    // SAFETY: `state` is a valid out-parameter for `SHGetSettings`.
+    unsafe { SHGetSettings(&mut state, SSF_SHOWEXTENSIONS.0) };
+    // The mask is also the bit of `fShowExtensions` in the state.
+    let shows_extensions = (state._bitfield & SSF_SHOWEXTENSIONS.0 as i32) != 0;
+    (!shows_extensions).then_some(extension)
 }
 
 fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
@@ -908,5 +933,25 @@ mod tests {
             assert!(set_suggested_name(&dialog, name).is_err(), "{name:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn hidden_extension_follows_shell_setting_and_ignores_missing_extensions() {
+        let mut state = SHELLFLAGSTATE::default();
+        // SAFETY: `state` is a valid out-parameter for `SHGetSettings`.
+        unsafe { SHGetSettings(&mut state, SSF_SHOWEXTENSIONS.0) };
+        let shows_extensions = (state._bitfield & SSF_SHOWEXTENSIONS.0 as i32) != 0;
+
+        assert_eq!(
+            hidden_extension("note.txt"),
+            (!shows_extensions).then_some("txt")
+        );
+        assert_eq!(
+            hidden_extension("foo.bar.rs"),
+            (!shows_extensions).then_some("rs")
+        );
+        for name in ["", "Makefile", ".gitignore", "note.", "dir.d\\Makefile"] {
+            assert_eq!(hidden_extension(name), None, "for {name:?}");
+        }
     }
 }

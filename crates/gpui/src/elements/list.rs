@@ -1177,14 +1177,14 @@ impl StateInner {
             first = cursor.start().count.clamp(limit, first);
         }
         cursor.seek_forward(&Height(start_y + viewport.end), Bias::Left);
-        let mut last = cursor.start().count;
-        if last > scroll_top.item_ix && cursor.start().has_unknown_height {
+        let mut end = cursor.start().count + usize::from(cursor.item().is_some());
+        if cursor.start().count > scroll_top.item_ix && cursor.start().has_unknown_height {
             // За неизвестной строкой может лежать другая уже измеренная страница.
             cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
             cursor.search_forward(|summary| summary.has_unknown_height);
-            last = last.min(cursor.start().count);
+            end = end.min(cursor.start().count + usize::from(cursor.item().is_some()));
         }
-        first..(last + 1).min(items.summary().count)
+        first..end
     }
 
     /// Returns the event for the scroll handler, and whether the list moved or stopped following.
@@ -3127,7 +3127,7 @@ mod test {
                 item_ix: 2,
                 offset_in_item: px(0.),
             });
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let update = window.last_a11y_tree_update().unwrap();
             let nodes: gpui_util::collections::FxHashMap<_, _> =
@@ -3420,6 +3420,38 @@ mod test {
                 assert_eq!((offset.item_ix, offset.offset_in_item), (3, px(10.)));
                 assert!(!state.is_following_tail());
             }
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_event_visible_range_stays_within_items(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        for (item_count, padding, scroll_down, expected) in [
+            (0, [30., 30.], 10., 0..0),
+            (3, [30., 30.], 10., 0..3),
+            (10, [30., 30.], 10., 0..4),
+            (10, [30., 30.], 1000., 6..10),
+            (10, [0., 60.], 10., 0..6),
+            (10, [0., 60.], 1000., 8..10),
+        ] {
+            let state = ListState::new(item_count, crate::ListAlignment::Top, px(200.));
+            let events = Rc::new(RefCell::new(Vec::new()));
+            state.set_scroll_handler({
+                let events = events.clone();
+                move |event, _, _| {
+                    events
+                        .borrow_mut()
+                        .push((event.visible_range.clone(), event.count))
+                }
+            });
+            draw_painted_list(&state, padding, |_| 20., cx);
+            cx.simulate_scroll(point(px(1.), px(1.)), point(px(0.), px(-scroll_down)));
+            assert_eq!(*events.borrow(), [(expected.clone(), item_count)]);
+            let painted = draw_painted_list(&state, padding, |_| 20., cx);
+            assert_eq!(
+                painted.iter().map(|row| row.0).collect::<Vec<_>>(),
+                expected.collect::<Vec<_>>()
+            );
         }
     }
 

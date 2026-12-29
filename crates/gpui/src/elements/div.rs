@@ -652,9 +652,9 @@ impl Element for Div {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Div, ExternalPaths, FileDropEvent, FocusHandle, IntoElement, Modifiers, Pixels,
-        Point, Render, ScrollHandle, Stateful, TestAppContext, VisualTestContext, Window, div,
-        point, prelude::*, px,
+        Bounds, Context, Div, ExternalPaths, FileDropEvent, FocusHandle, IntoElement, Modifiers,
+        Pixels, Point, Render, ScrollHandle, Stateful, TestAppContext, VisualTestContext, Window,
+        div, point, prelude::*, px, size,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -1020,6 +1020,51 @@ mod tests {
             assert_eq!(bounds.len(), count);
             for (i, b) in bounds.iter().enumerate() {
                 assert_eq!(b.size.height, px(10. + i as f32));
+            }
+        }
+    }
+
+    struct ScrollContainer {
+        scroll_handle: Option<ScrollHandle>,
+        reported: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for ScrollContainer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let reported = self.reported.clone();
+            let container = div()
+                .on_children_prepainted(move |bounds, _, _| *reported.borrow_mut() = bounds)
+                .id("container")
+                .w(px(100.))
+                .h(px(30.))
+                .overflow_y_scroll()
+                .children((0..3).map(|_| div().w(px(10.)).h(px(20.))));
+            match &self.scroll_handle {
+                Some(scroll_handle) => container.track_scroll(scroll_handle),
+                None => container,
+            }
+        }
+    }
+
+    #[crate::test]
+    fn children_prepainted_reports_children_of_a_tracked_scroll_container(cx: &mut TestAppContext) {
+        let expected = [px(0.), px(20.), px(40.)]
+            .map(|top| Bounds::new(point(px(0.), top), size(px(10.), px(20.))));
+
+        for scroll_handle in [None, Some(ScrollHandle::new())] {
+            let reported = Rc::new(RefCell::new(Vec::new()));
+            cx.add_window_view(|_, _| ScrollContainer {
+                scroll_handle: scroll_handle.clone(),
+                reported: reported.clone(),
+            });
+            assert_eq!(
+                *reported.borrow(),
+                expected,
+                "tracked: {}",
+                scroll_handle.is_some()
+            );
+            if let Some(scroll_handle) = scroll_handle {
+                assert_eq!(scroll_handle.bounds_for_item(2), Some(expected[2]));
             }
         }
     }

@@ -731,7 +731,7 @@ impl IosWindowState {
         let frame = self
             .window
             .convertRect_fromWindow(self.keyboard_frame.get(), None);
-        let frame = self.view.convertRect_fromView(frame, None);
+        let frame = self.view.convertRect_fromView(frame, Some(&self.window));
         WindowInsets::keyboard_height(
             logical_bounds(self.view.bounds()),
             logical_bounds(frame),
@@ -1058,5 +1058,93 @@ impl PlatformWindow for IosWindow {
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
         self.text_input_view.set_configuration(&configuration);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, CallbackSlot, Pixels, WindowInsets, point, px, size};
+
+    const VIEW: Bounds<Pixels> = Bounds {
+        origin: point(px(0.), px(0.)),
+        size: size(px(400.), px(800.)),
+    };
+
+    #[test]
+    fn docked_keyboard_insets_the_view_by_its_height() {
+        let keyboard = Bounds::new(point(px(0.), px(500.)), size(px(400.), px(300.)));
+        assert_eq!(
+            WindowInsets::keyboard_height(VIEW, keyboard, px(0.5)),
+            px(300.)
+        );
+    }
+
+    #[test]
+    fn keyboard_outside_the_view_does_not_inset_it() {
+        let below = Bounds::new(point(px(0.), px(800.)), size(px(400.), px(300.)));
+        assert_eq!(WindowInsets::keyboard_height(VIEW, below, px(0.5)), px(0.));
+
+        let beside = Bounds::new(point(px(400.), px(500.)), size(px(400.), px(300.)));
+        assert_eq!(WindowInsets::keyboard_height(VIEW, beside, px(0.5)), px(0.));
+    }
+
+    #[test]
+    fn only_the_covered_part_of_the_keyboard_insets_the_view() {
+        let keyboard = Bounds::new(point(px(-200.), px(700.)), size(px(800.), px(300.)));
+        assert_eq!(
+            WindowInsets::keyboard_height(VIEW, keyboard, px(0.5)),
+            px(100.)
+        );
+    }
+
+    #[test]
+    fn callback_is_unavailable_during_dispatch_and_restored_afterward() {
+        let slot = CallbackSlot::default();
+        slot.set(1);
+        assert_eq!(
+            slot.with(|value| {
+                *value += 1;
+                assert!(
+                    slot.with(|_| panic!("reentered the same handler"))
+                        .is_none()
+                );
+                *value
+            }),
+            Some(2)
+        );
+        assert_eq!(slot.with(|value| *value), Some(2));
+    }
+
+    #[test]
+    fn callback_replacement_during_dispatch_is_preserved() {
+        let slot = CallbackSlot::default();
+        slot.set(1);
+        slot.with(|_| {
+            slot.set(2);
+            slot.with(|value| *value += 1);
+        });
+        assert_eq!(slot.take(), Some(3));
+    }
+
+    #[test]
+    fn withdrawing_an_in_flight_handler_does_not_restore_it() {
+        let slot = CallbackSlot::default();
+        slot.set(1);
+        slot.with(|_| assert!(slot.replace(None).is_none()));
+        assert!(
+            slot.with(|_| panic!("restored a withdrawn handler"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn removing_a_replacement_does_not_resurrect_the_previous_handler() {
+        let slot = CallbackSlot::default();
+        slot.set(1);
+        slot.with(|_| {
+            slot.set(2);
+            assert_eq!(slot.take(), Some(2));
+        });
+        assert!(slot.take().is_none());
     }
 }

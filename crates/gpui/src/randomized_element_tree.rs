@@ -4132,7 +4132,7 @@ mod tests {
             }
             // Unconditional candidate draws can mask missed notifications.
             if window.invalidator.is_dirty() {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             }
             snapshot_with_hitboxes(window)
         })
@@ -4424,7 +4424,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (SceneSnapshot, Vec<HitboxSnapshot>) {
         cx.update_window(window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             snapshot_with_hitboxes(window)
         })
         .expect("window should remain open")
@@ -4443,10 +4443,8 @@ mod tests {
 
     fn draw_window(window: AnyWindowHandle, cx: &mut TestAppContext) -> SceneSnapshot {
         cx.update_window(window, |_, window, cx| {
-            let arena_clear_needed = window.draw(cx);
-            let scene = SceneSnapshot::from_window(window);
-            arena_clear_needed.clear(cx);
-            scene
+            window.draw(cx);
+            SceneSnapshot::from_window(window)
         })
         .expect("randomized element tree window should remain open while drawing")
     }

@@ -149,6 +149,10 @@ impl Arena {
         self.scope_depth += 1;
     }
 
+    pub(crate) fn is_scoped(&self) -> bool {
+        self.scope_depth != 0
+    }
+
     /// Ends the innermost scope started with `begin_scope`.
     ///
     /// Panics if no scope is active: an unbalanced `end_scope` would let `clear`
@@ -169,7 +173,7 @@ impl Arena {
     /// draw's clear must not free memory the outer draw still references, so it is
     /// deferred: the outer draw's own clear will drop both draws' allocations.
     pub(crate) fn clear(&mut self) {
-        if self.scope_depth == 0 {
+        if !self.is_scoped() {
             let used_elements = self.elements.len();
             let used_chunks = if used_elements == 0 {
                 0
@@ -237,13 +241,13 @@ impl Arena {
     fn force_clear(&mut self) {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
-        self.elements.clear();
         if !self.chunks.is_empty() {
             for chunk_index in 0..=self.current_chunk_index {
                 self.chunks[chunk_index].reset();
             }
         }
         self.current_chunk_index = 0;
+        self.elements.clear();
     }
 
     #[inline(always)]
@@ -415,7 +419,7 @@ mod tests {
             for _ in 0..count {
                 std::hint::black_box(div().into_any_element());
             }
-            scope.exit(&cx.element_arena).clear(cx);
+            drop(scope);
         };
         draw(cx, 16_384);
         let peak = cx.element_arena.borrow().capacity();
@@ -463,13 +467,13 @@ mod tests {
     #[test]
     fn test_arena_grow() {
         let mut arena = Arena::new(8);
-        arena.alloc(|| 1u64);
-        arena.alloc(|| 2u64);
+        arena.alloc(|| [1u8; 8]);
+        arena.alloc(|| [2u8; 8]);
 
         assert_eq!(arena.capacity(), 16);
 
-        arena.alloc(|| 3u32);
-        arena.alloc(|| 4u32);
+        arena.alloc(|| [3u8; 4]);
+        arena.alloc(|| [4u8; 4]);
 
         assert_eq!(arena.capacity(), 24);
     }
@@ -724,5 +728,27 @@ mod tests {
         arena.alloc(|| [5u8; 128]);
         arena.clear();
         assert_eq!(arena.capacity(), oversized_cap);
+    }
+
+    #[test]
+    fn test_clear_resets_chunks_after_drop_panic() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop boom");
+            }
+        }
+
+        let mut arena = Arena::new(16);
+        arena.alloc(|| [0u8; 16]);
+        arena.alloc(|| PanicOnDrop);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            arena.clear();
+        }));
+        assert!(result.is_err());
+
+        arena.alloc(|| [1u8; 16]);
+        assert_eq!(arena.capacity(), 16);
     }
 }

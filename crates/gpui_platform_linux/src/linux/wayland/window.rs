@@ -2337,22 +2337,18 @@ impl WaylandWindowStatePtr {
     pub(crate) fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
         let (size, scale) = {
             let mut state = self.state.borrow_mut();
+            let size = size.unwrap_or(state.bounds.size);
             let size = if state.has_toplevel_viewport() {
-                Some(toplevel_viewport_size(size.unwrap_or(state.bounds.size)))
+                toplevel_viewport_size(size)
             } else {
-                size
+                size.map(|dimension| dimension.max(px(1.0)))
             };
-            if size.is_none_or(|size| size == state.bounds.size)
-                && scale.is_none_or(|scale| scale == state.scale)
-            {
+            let scale = scale.unwrap_or(state.scale);
+            if size == state.bounds.size && scale == state.scale {
                 return;
             }
-            if let Some(size) = size {
-                state.bounds.size = size;
-            }
-            if let Some(scale) = scale {
-                state.scale = scale;
-            }
+            state.bounds.size = size;
+            state.scale = scale;
             let device_bounds = state.bounds.to_device_pixels(state.scale);
             if let Some(renderer) = &mut state.common.renderer {
                 renderer.update_drawable_size(device_bounds.size);

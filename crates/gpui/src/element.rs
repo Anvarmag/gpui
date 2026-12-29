@@ -1231,7 +1231,7 @@ mod global_element_id_tests {
                 cx.update_window(window, |_, window, cx| {
                     window.refresh();
                     let started = std::time::Instant::now();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     started.elapsed()
                 })
                 .unwrap()
@@ -1351,7 +1351,7 @@ mod a11y_rect_tests {
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
 
             let update = window.last_a11y_tree_update().unwrap();
             let (_, node) = update
@@ -1613,8 +1613,7 @@ mod any_element_storage_tests {
             "arena-backed AnyElement stays alive until the frame arena clears"
         );
 
-        let _clear = scope.exit(&arena);
-        arena.borrow_mut().clear();
+        drop(scope);
         assert!(small_dropped.get());
     }
 

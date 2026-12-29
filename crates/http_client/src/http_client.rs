@@ -321,22 +321,21 @@ impl HttpClient for HttpClientWithUrl {
 }
 
 pub fn read_proxy_from_env() -> Option<Url> {
-    proxy_from_vars(|name| std::env::var(name).ok())
+    proxy_from_env(|name| std::env::var(name).ok())
 }
 
-fn proxy_from_vars(var: impl Fn(&str) -> Option<String>) -> Option<Url> {
-    const ENV_VARS: &[&str] = &[
+fn proxy_from_env(get: impl Fn(&str) -> Option<String>) -> Option<Url> {
+    [
         "ALL_PROXY",
         "all_proxy",
         "HTTPS_PROXY",
         "https_proxy",
         "HTTP_PROXY",
         "http_proxy",
-    ];
-
-    ENV_VARS
-        .iter()
-        .find_map(|name| var(name).as_deref().and_then(parse_proxy_url))
+    ]
+    .into_iter()
+    .filter_map(get)
+    .find_map(|value| parse_proxy_url(&value))
 }
 
 fn parse_proxy_url(value: &str) -> Option<Url> {
@@ -365,23 +364,23 @@ fn parse_proxy_url(value: &str) -> Option<Url> {
 }
 
 pub fn read_no_proxy_from_env() -> Option<String> {
-    no_proxy_from_vars(|name| std::env::var(name).ok())
+    no_proxy_from_env(|name| std::env::var(name).ok())
 }
 
-fn no_proxy_from_vars(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    const ENV_VARS: &[&str] = &["NO_PROXY", "no_proxy"];
-
-    ENV_VARS.iter().find_map(|name| {
-        let value = var(name)?;
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            None
-        } else if trimmed.len() == value.len() {
-            Some(value)
-        } else {
-            Some(trimmed.to_owned())
-        }
-    })
+fn no_proxy_from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["NO_PROXY", "no_proxy"]
+        .into_iter()
+        .filter_map(get)
+        .find_map(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() == value.len() {
+                Some(value)
+            } else {
+                Some(trimmed.to_owned())
+            }
+        })
 }
 
 pub struct BlockedHttpClient;
@@ -645,7 +644,7 @@ mod tests {
             ),
         ];
         for (vars, expected) in cases {
-            let proxy = proxy_from_vars(|name| {
+            let proxy = proxy_from_env(|name| {
                 vars.iter()
                     .find(|(var, _)| *var == name)
                     .map(|(_, value)| value.to_string())
@@ -762,7 +761,7 @@ mod tests {
             ),
         ];
         for (vars, expected) in cases {
-            let proxy = proxy_from_vars(|name| {
+            let proxy = proxy_from_env(|name| {
                 vars.iter()
                     .find(|(var, _)| *var == name)
                     .map(|(_, value)| value.to_string())
@@ -796,7 +795,7 @@ mod tests {
             ),
         ];
         for (vars, expected) in cases {
-            let no_proxy = no_proxy_from_vars(|name| {
+            let no_proxy = no_proxy_from_env(|name| {
                 vars.iter()
                     .find(|(var, _)| *var == name)
                     .map(|(_, value)| value.to_string())
@@ -869,7 +868,7 @@ mod tests {
             ),
         ];
         for (vars, expected) in cases {
-            let proxy = proxy_from_vars(|name| {
+            let proxy = proxy_from_env(|name| {
                 vars.iter()
                     .find(|(var, _)| *var == name)
                     .map(|(_, value)| value.to_string())
@@ -917,5 +916,44 @@ mod tests {
         assert_eq!(client.proxy().map(Url::as_str), expected);
         let client = HttpClientWithUrl::new(transport, "https://api.test", Some(address.into()));
         assert_eq!(client.proxy().map(Url::as_str), expected);
+    }
+
+    #[test]
+    fn proxy_uses_first_parseable_url() {
+        let proxy = proxy_from_env(|name| {
+            let value = match name {
+                "ALL_PROXY" => "",
+                "all_proxy" => "  ",
+                "HTTPS_PROXY" => "not a URL",
+                "https_proxy" => "http://first.example",
+                "HTTP_PROXY" => "http://second.example",
+                _ => return None,
+            };
+            Some(value.to_owned())
+        });
+        assert_eq!(
+            proxy.as_ref().map(Url::as_str),
+            Some("http://first.example/")
+        );
+        assert!(proxy_from_env(|_| Some("invalid url".to_owned())).is_none());
+        assert_eq!(
+            proxy_from_env(|_| Some("invalid".to_owned()))
+                .as_ref()
+                .map(Url::as_str),
+            Some("http://invalid/")
+        );
+    }
+
+    #[test]
+    fn no_proxy_uses_first_nonblank_list() {
+        for (upper, expected) in [("", "localhost"), ("  ", "localhost"), ("::1", "::1")] {
+            let value = no_proxy_from_env(|name| match name {
+                "NO_PROXY" => Some(upper.to_owned()),
+                "no_proxy" => Some("localhost".to_owned()),
+                _ => None,
+            });
+            assert_eq!(value.as_deref(), Some(expected));
+        }
+        assert!(no_proxy_from_env(|_| Some(String::new())).is_none());
     }
 }

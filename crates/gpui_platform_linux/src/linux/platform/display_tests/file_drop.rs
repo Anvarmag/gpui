@@ -96,6 +96,27 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         assert_eq!(dropped.try_recv().is_ok(), has_files, "{offer}");
     }
 
+    let paths: Vec<PathBuf> = (0..200)
+        .map(|ix| format!("/photos/holiday/IMG_{ix:04}.jpg").into())
+        .collect();
+    let uri_list: String = paths
+        .iter()
+        .map(|path| format!("{}\r\n", url::Url::from_file_path(path).unwrap()))
+        .collect();
+    assert!(uri_list.len() > 4096);
+    let drag = async move { drag_offer(target, "text/uri-list", uri_list.as_bytes()) };
+    assert_eq!(cx.background_executor().spawn(drag).await, [1, 1, 1, 1]);
+    assert_eq!(dropped.next().await, Some(paths));
+    let scale = handle
+        .update(cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            super::device_point(dragged.next().await.unwrap(), scale),
+            point(32, 32)
+        );
+    }
+
     // A dialog keeps files away from the window behind it.
     let status = Command::new("xdotool")
         .args(["windowfocus", "--sync", &id])

@@ -2097,9 +2097,8 @@ mod tests {
 
     fn draw_window(cx: &mut VisualTestContext) {
         cx.update(|window, cx| {
-            let arena_clear = window.draw(cx);
+            window.draw(cx);
             window.present_if_needed();
-            arena_clear.clear(cx);
         });
     }
 

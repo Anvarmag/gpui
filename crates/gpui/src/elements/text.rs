@@ -667,45 +667,45 @@ impl StyledText {
         self
     }
 
+    /// Sets the font family of the overridden ranges. Runs that an override only partly covers are
+    /// split at its ends.
     fn apply_font_family_overrides(
         runs: &mut Vec<TextRun>,
         overrides: &[(Range<usize>, SharedString)],
     ) {
+        if overrides.is_empty() {
+            return;
+        }
+        let old_runs = mem::take(runs);
+        runs.reserve(old_runs.len());
         let mut overrides = overrides.iter().peekable();
-        let mut split_runs = Vec::with_capacity(runs.len());
         let mut offset = 0;
-        for mut run in runs.drain(..) {
+        for run in old_runs {
+            if run.len == 0 {
+                runs.push(run);
+                continue;
+            }
             let run_end = offset + run.len;
-            loop {
+            while offset < run_end {
+                while overrides
+                    .next_if(|(range, _)| range.is_empty() || range.end <= offset)
+                    .is_some()
+                {}
                 let (piece_end, family) = match overrides.peek() {
-                    Some((range, _)) if range.end <= offset => {
-                        overrides.next();
-                        continue;
-                    }
                     Some((range, family)) if range.start <= offset => (range.end, Some(family)),
                     Some((range, _)) => (range.start, None),
                     None => (run_end, None),
                 };
                 let piece_end = piece_end.min(run_end);
-                let len = piece_end - offset;
-                offset = piece_end;
-                if piece_end == run_end {
-                    run.len = len;
-                    if let Some(family) = family {
-                        run.font.family = family.clone();
-                    }
-                    split_runs.push(run);
-                    break;
-                }
                 let mut piece = run.clone();
-                piece.len = len;
+                piece.len = piece_end - offset;
                 if let Some(family) = family {
                     piece.font.family = family.clone();
                 }
-                split_runs.push(piece);
+                runs.push(piece);
+                offset = piece_end;
             }
         }
-        *runs = split_runs;
     }
 
     /// Set the text runs for this piece of text.
@@ -3242,7 +3242,7 @@ mod tests {
             ..Default::default()
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             test(view.read(cx).clone(), window, cx);
         });
     }
@@ -4004,7 +4004,7 @@ mod tests {
             let outside = point(inside.x, links.layout.bounds().bottom() + px(1.));
             window.dispatch_mouse_move(links.at(1), cx);
             window.dispatch_mouse_move(inside, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_mouse_move(inside + point(px(0.), px(1.)), cx);
             window.dispatch_mouse_move(outside, cx);
             window.dispatch_mouse_move(outside, cx);
@@ -4474,7 +4474,7 @@ mod tests {
             assert_eq!(*links.clicks.borrow(), [0, 1]);
 
             down(window, cx, links.at(1), MouseButton::Left);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             up(window, cx, links.at(1), MouseButton::Left);
             assert_eq!(*links.clicks.borrow(), [0, 1, 0]);
         });
@@ -4590,7 +4590,7 @@ mod tests {
             let first = links.at(1);
             for release in [links.at(7), links.at(11), point(px(5.), px(200.))] {
                 down(window, cx, first, MouseButton::Left);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 up(window, cx, release, MouseButton::Left);
                 up(window, cx, first, MouseButton::Left);
                 assert!(links.clicks.borrow().is_empty());
@@ -4672,7 +4672,7 @@ mod tests {
         with_links(cx, |links, window, cx| {
             let first = links.at(1);
             down(window, cx, first, MouseButton::Right);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             up(window, cx, first, MouseButton::Right);
             up(window, cx, first, MouseButton::Left);
             assert!(links.clicks.borrow().is_empty());
@@ -4773,6 +4773,67 @@ mod tests {
                 row.child(text)
             });
             assert_eq!(layout.text(), "abc…j", "{white_space:?}");
+        }
+    }
+
+    #[test]
+    fn font_family_overrides_split_runs() {
+        let red = |len| TextRun {
+            color: crate::red(),
+            ..TextStyle::default().to_run(len)
+        };
+        let blue = |len| TextRun {
+            color: crate::blue(),
+            ..TextStyle::default().to_run(len)
+        };
+        let family = |family: &'static str, mut run: TextRun| {
+            run.font.family = family.into();
+            run
+        };
+
+        for (runs, overrides, expected) in [
+            // The start, middle and end of a run.
+            (
+                vec![red(11)],
+                vec![(0..5, "A")],
+                vec![family("A", red(5)), red(6)],
+            ),
+            (
+                vec![red(11)],
+                vec![(2..5, "A"), (8..11, "B")],
+                vec![red(2), family("A", red(3)), red(3), family("B", red(3))],
+            ),
+            // Adjacent overrides.
+            (
+                vec![red(4)],
+                vec![(0..2, "A"), (2..4, "B")],
+                vec![family("A", red(2)), family("B", red(2))],
+            ),
+            // An override that crosses from one run into the next.
+            (
+                vec![red(4), blue(4)],
+                vec![(2..6, "A")],
+                vec![red(2), family("A", red(2)), family("A", blue(2)), blue(2)],
+            ),
+            // An override that covers whole runs.
+            (
+                vec![red(4), blue(4), red(2)],
+                vec![(0..8, "A")],
+                vec![family("A", red(4)), family("A", blue(4)), red(2)],
+            ),
+            (vec![red(4)], vec![], vec![red(4)]),
+            // Empty override inside a run doesn't split it.
+            (vec![red(10)], vec![(3..3, "A")], vec![red(10)]),
+            // Empty text has one empty run.
+            (vec![red(0)], vec![], vec![red(0)]),
+        ] {
+            let overrides = overrides
+                .into_iter()
+                .map(|(range, family)| (range, family.into()))
+                .collect::<Vec<_>>();
+            let mut actual = runs;
+            StyledText::apply_font_family_overrides(&mut actual, &overrides);
+            assert_eq!(actual, expected, "{overrides:?}");
         }
     }
 
