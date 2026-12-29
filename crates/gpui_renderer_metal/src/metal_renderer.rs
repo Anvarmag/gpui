@@ -1389,25 +1389,21 @@ impl MetalRenderer {
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
+            let batch_context = BatchContext {
+                writer,
+                instance_bindings: &instance_bindings,
+                viewport_size,
+                depth: quad_depth(quad_cursor, depth_scale) as f64,
+                command_encoder: &command_encoder,
+                pass_state: &mut pass_state,
+            };
             match batch {
                 PrimitiveBatch::Shadows(range) => {
                     let range = scratch.shadows.range_if(compacted, range);
                     if !range.is_empty()
                         && let Some(binding) = instance_bindings.shadows
                     {
-                        let depth = quad_depth(quad_cursor, depth_scale) as f64;
-                        pass_state.set_depth(&command_encoder, viewport_size, depth, depth);
-                        self.draw_instances(
-                            BoundPipeline::Shadows,
-                            self.pipelines.shadows_pipeline_state.state(),
-                            RenderPassState::SHADOWS,
-                            writer.buffer(binding.buffer_index),
-                            binding.offset,
-                            ShadowInputIndex::Shadows as usize,
-                            range,
-                            &command_encoder,
-                            &mut pass_state,
-                        );
+                        self.draw_instances(InstanceKind::Shadow, binding, range, batch_context);
                     }
                 }
                 PrimitiveBatch::Quads(range) => {
@@ -1450,19 +1446,7 @@ impl MetalRenderer {
                     if !range.is_empty()
                         && let Some(binding) = instance_bindings.underlines
                     {
-                        let depth = quad_depth(quad_cursor, depth_scale) as f64;
-                        pass_state.set_depth(&command_encoder, viewport_size, depth, depth);
-                        self.draw_instances(
-                            BoundPipeline::Underlines,
-                            self.pipelines.underlines_pipeline_state.state(),
-                            RenderPassState::UNDERLINES,
-                            writer.buffer(binding.buffer_index),
-                            binding.offset,
-                            UnderlineInputIndex::Underlines as usize,
-                            range,
-                            &command_encoder,
-                            &mut pass_state,
-                        );
+                        self.draw_instances(InstanceKind::Underline, binding, range, batch_context);
                     }
                 }
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
@@ -1470,17 +1454,7 @@ impl MetalRenderer {
                     if !range.is_empty()
                         && let Some(binding) = instance_bindings.monochrome_sprites
                     {
-                        let depth = quad_depth(quad_cursor, depth_scale) as f64;
-                        self.draw_monochrome_sprites(
-                            writer.buffer(binding.buffer_index),
-                            binding.offset,
-                            texture_id,
-                            range,
-                            viewport_size,
-                            depth,
-                            &command_encoder,
-                            &mut pass_state,
-                        );
+                        self.draw_monochrome_sprites(binding, texture_id, range, batch_context);
                     }
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
@@ -1488,17 +1462,7 @@ impl MetalRenderer {
                     if !range.is_empty()
                         && let Some(binding) = instance_bindings.polychrome_sprites
                     {
-                        let depth = quad_depth(quad_cursor, depth_scale) as f64;
-                        self.draw_polychrome_sprites(
-                            writer.buffer(binding.buffer_index),
-                            binding.offset,
-                            texture_id,
-                            range,
-                            viewport_size,
-                            depth,
-                            &command_encoder,
-                            &mut pass_state,
-                        );
+                        self.draw_polychrome_sprites(binding, texture_id, range, batch_context);
                     }
                 }
                 PrimitiveBatch::Customs(range) => {
@@ -1583,36 +1547,19 @@ impl MetalRenderer {
                     }
                 }
                 PrimitiveBatch::Surfaces(range) => {
-                    let depth = quad_depth(quad_cursor, depth_scale) as f64;
                     if let Err(error) = self.draw_surfaces(
                         &scene.surfaces[range.clone()],
                         range.start,
                         damage_rect,
-                        writer,
-                        &instance_bindings,
-                        viewport_size,
-                        depth,
-                        &command_encoder,
                         surface_textures,
-                        &mut pass_state,
+                        batch_context,
                     ) {
                         command_encoder.endEncoding();
                         return Err(error);
                     }
                 }
                 PrimitiveBatch::NativeViews(range) => {
-                    let depth = quad_depth(quad_cursor, depth_scale) as f64;
-                    self.draw_native_views(
-                        &scene.native_views,
-                        range,
-                        damage_rect,
-                        writer,
-                        &instance_bindings,
-                        viewport_size,
-                        depth,
-                        &command_encoder,
-                        &mut pass_state,
-                    );
+                    self.draw_native_views(&scene.native_views, range, damage_rect, batch_context);
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
@@ -1756,19 +1703,21 @@ impl MetalRenderer {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn draw_native_views(
         &self,
         native_views: &[gpui::PaintNativeView],
         range: Range<usize>,
         damage: Option<DamageRect>,
-        writer: &InstanceBufferWriter,
-        instance_bindings: &InstanceBindings,
-        viewport_size: Size<DevicePixels>,
-        depth: f64,
-        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        pass_state: &mut RenderPassState,
+        context: BatchContext<'_>,
     ) {
+        let BatchContext {
+            writer,
+            instance_bindings,
+            viewport_size,
+            depth,
+            command_encoder,
+            pass_state,
+        } = context;
         let Some(binding) = instance_bindings.native_views else {
             return;
         };
@@ -1851,20 +1800,18 @@ impl MetalRenderer {
                     tiles.offset,
                     PathTileInputIndex::Tiles as usize,
                 );
-                if let Some(curves) = instance_bindings.path_curves {
-                    command_encoder.setFragmentBuffer_offset_atIndex(
-                        Some(writer.buffer(curves.buffer_index)),
-                        curves.offset,
-                        PathTileInputIndex::Curves as usize,
-                    );
-                    pass_state.record_buffer_bind();
-                }
+                let curves = instance_bindings.path_curves.unwrap_or(tiles);
+                command_encoder.setFragmentBuffer_offset_atIndex(
+                    Some(writer.buffer(curves.buffer_index)),
+                    curves.offset,
+                    PathTileInputIndex::Curves as usize,
+                );
                 command_encoder.setFragmentBuffer_offset_atIndex(
                     Some(paints_buffer),
                     paints.offset,
                     PathTileInputIndex::Paints as usize,
                 );
-                pass_state.record_buffer_binds(4);
+                pass_state.record_buffer_binds(5);
             }
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
@@ -1876,19 +1823,38 @@ impl MetalRenderer {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn draw_instances(
         &self,
-        pipeline_kind: BoundPipeline,
-        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
-        buffer_bit: u16,
-        buffer: &ProtocolObject<dyn MTLBuffer>,
-        offset: usize,
-        input_index: usize,
+        kind: InstanceKind,
+        binding: InstanceBinding,
         run: Range<usize>,
-        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        pass_state: &mut RenderPassState,
+        context: BatchContext<'_>,
     ) {
+        let BatchContext {
+            writer,
+            instance_bindings: _,
+            viewport_size,
+            depth,
+            command_encoder,
+            pass_state,
+        } = context;
+        let buffer = writer.buffer(binding.buffer_index);
+        let offset = binding.offset;
+        let (pipeline_kind, pipeline, buffer_bit, input_index) = match kind {
+            InstanceKind::Shadow => (
+                BoundPipeline::Shadows,
+                self.pipelines.shadows_pipeline_state.state(),
+                RenderPassState::SHADOWS,
+                ShadowInputIndex::Shadows as usize,
+            ),
+            InstanceKind::Underline => (
+                BoundPipeline::Underlines,
+                self.pipelines.underlines_pipeline_state.state(),
+                RenderPassState::UNDERLINES,
+                UnderlineInputIndex::Underlines as usize,
+            ),
+        };
+        pass_state.set_depth(command_encoder, viewport_size, depth, depth);
         pass_state.set_pipeline(command_encoder, pipeline_kind, pipeline);
         // SAFETY: The scene's instance range matches the uploaded shader layouts and slots.
         // Metal retains the buffer, and writer.finish publishes its writes.
@@ -1908,18 +1874,23 @@ impl MetalRenderer {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn draw_monochrome_sprites(
         &self,
-        buffer: &ProtocolObject<dyn MTLBuffer>,
-        offset: usize,
+        binding: InstanceBinding,
         texture_id: AtlasTextureId,
         run: Range<usize>,
-        viewport_size: Size<DevicePixels>,
-        depth: f64,
-        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        pass_state: &mut RenderPassState,
+        context: BatchContext<'_>,
     ) {
+        let BatchContext {
+            writer,
+            instance_bindings: _,
+            viewport_size,
+            depth,
+            command_encoder,
+            pass_state,
+        } = context;
+        let buffer = writer.buffer(binding.buffer_index);
+        let offset = binding.offset;
         if pass_state.monochrome_texture != Some(texture_id) {
             let bound = self
                 .sprite_atlas
@@ -1975,18 +1946,23 @@ impl MetalRenderer {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn draw_polychrome_sprites(
         &self,
-        buffer: &ProtocolObject<dyn MTLBuffer>,
-        offset: usize,
+        binding: InstanceBinding,
         texture_id: AtlasTextureId,
         run: Range<usize>,
-        viewport_size: Size<DevicePixels>,
-        depth: f64,
-        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        pass_state: &mut RenderPassState,
+        context: BatchContext<'_>,
     ) {
+        let BatchContext {
+            writer,
+            instance_bindings: _,
+            viewport_size,
+            depth,
+            command_encoder,
+            pass_state,
+        } = context;
+        let buffer = writer.buffer(binding.buffer_index);
+        let offset = binding.offset;
         if pass_state.polychrome_texture != Some(texture_id) {
             let bound = self
                 .sprite_atlas
@@ -2047,20 +2023,22 @@ impl MetalRenderer {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn draw_surfaces(
         &mut self,
         surfaces: &[PaintSurface],
         first_surface: usize,
         damage: Option<DamageRect>,
-        writer: &InstanceBufferWriter,
-        instance_bindings: &InstanceBindings,
-        viewport_size: Size<DevicePixels>,
-        depth: f64,
-        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-        pass_state: &mut RenderPassState,
+        context: BatchContext<'_>,
     ) -> Result<()> {
+        let BatchContext {
+            writer,
+            instance_bindings,
+            viewport_size,
+            depth,
+            command_encoder,
+            pass_state,
+        } = context;
         if surfaces.is_empty() {
             return Ok(());
         }
@@ -2567,6 +2545,20 @@ struct InstanceBinding {
     offset: usize,
 }
 
+struct BatchContext<'a> {
+    writer: &'a InstanceBufferWriter,
+    instance_bindings: &'a InstanceBindings,
+    viewport_size: Size<DevicePixels>,
+    depth: f64,
+    command_encoder: &'a ProtocolObject<dyn MTLRenderCommandEncoder>,
+    pass_state: &'a mut RenderPassState,
+}
+
+enum InstanceKind {
+    Shadow,
+    Underline,
+}
+
 struct InstanceBindings {
     quads: Option<InstanceBinding>,
     path_tiles: Option<InstanceBinding>,
@@ -3069,6 +3061,45 @@ mod tests {
         );
         drop(second);
         assert!(pipelines.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn clipped_path_interior_binds_all_shader_inputs() -> Result<()> {
+        use gpui::{point, px};
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut builder = gpui::PathBuilder::fill();
+        let rect = Bounds::new(point(px(-256.), px(-256.)), size(px(512.), px(512.)));
+        builder.add_polygon(
+            &[
+                rect.origin,
+                rect.top_right(),
+                rect.bottom_right(),
+                rect.bottom_left(),
+            ],
+            true,
+        );
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.)));
+        let path = PaintedPath::new(
+            builder.build()?,
+            1.,
+            ContentMask { bounds },
+            gpui::blue().into(),
+        );
+        assert!(path.tile_count() > 0 && path.curves().is_empty());
+        let mut scene = Scene::default();
+        scene.insert_primitive(path);
+        scene.finish();
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
+        assert_eq!(renderer.last_encode_stats.buffer_binds, 5);
+        assert!(
+            image
+                .pixels()
+                .iter()
+                .all(|pixel| *pixel == [255, 0, 0, 255])
+        );
         Ok(())
     }
 

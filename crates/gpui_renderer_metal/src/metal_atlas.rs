@@ -601,12 +601,10 @@ impl MetalAtlasTexture {
                 if dst_x_bytes == 0 && row_bytes == backing.row_bytes {
                     ptr::copy_nonoverlapping(upload.bytes.as_ptr(), dst_base, row_bytes * height);
                 } else {
-                    let mut src = upload.bytes.as_ptr();
-                    let mut dst = dst_base;
-                    for _ in 0..height {
+                    for row in 0..height {
+                        let src = upload.bytes.as_ptr().add(row * row_bytes);
+                        let dst = dst_base.add(row * backing.row_bytes);
                         ptr::copy_nonoverlapping(src, dst, row_bytes);
-                        src = src.add(row_bytes);
-                        dst = dst.add(backing.row_bytes);
                     }
                 }
             }
@@ -966,54 +964,56 @@ mod tests {
             (AtlasTextureKind::Monochrome, 1),
             (AtlasTextureKind::Polychrome, 4),
         ] {
-            let texture = state.backend.push_texture(
-                size(DevicePixels(8), DevicePixels(8)),
-                kind,
-                false,
-                true,
-                None,
-            )?;
-            texture.upload(
-                Point::default(),
-                &AtlasUpload::new(
-                    kind,
+            for (is_image, x, y) in [(true, 2, 3), (false, 5, 6)] {
+                let texture = state.backend.push_texture(
                     size(DevicePixels(8), DevicePixels(8)),
-                    &vec![0; 8 * 8 * bytes_per_pixel],
-                )?,
-            )?;
-            let pixels = (1..=3 * 2 * bytes_per_pixel)
-                .map(|value| value as u8)
-                .collect::<Vec<_>>();
-            texture.upload(
-                point(DevicePixels(2), DevicePixels(3)),
-                &AtlasUpload::new(kind, size(DevicePixels(3), DevicePixels(2)), &pixels)?,
-            )?;
-            let mut actual = vec![0; 8 * 8 * bytes_per_pixel];
-            unsafe {
-                texture
-                    .metal_texture
-                    .getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                        NonNull::from(actual.as_mut_slice()).cast(),
-                        8 * bytes_per_pixel,
-                        MTLRegion {
-                            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                            size: MTLSize {
-                                width: 8,
-                                height: 8,
-                                depth: 1,
+                    kind,
+                    !is_image,
+                    is_image,
+                    None,
+                )?;
+                texture.upload(
+                    Point::default(),
+                    &AtlasUpload::new(
+                        kind,
+                        size(DevicePixels(8), DevicePixels(8)),
+                        &vec![0; 8 * 8 * bytes_per_pixel],
+                    )?,
+                )?;
+                let pixels = (1..=3 * 2 * bytes_per_pixel)
+                    .map(|value| value as u8)
+                    .collect::<Vec<_>>();
+                texture.upload(
+                    point(DevicePixels(x), DevicePixels(y)),
+                    &AtlasUpload::new(kind, size(DevicePixels(3), DevicePixels(2)), &pixels)?,
+                )?;
+                let mut actual = vec![0; 8 * 8 * bytes_per_pixel];
+                unsafe {
+                    texture
+                        .metal_texture
+                        .getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                            NonNull::from(actual.as_mut_slice()).cast(),
+                            8 * bytes_per_pixel,
+                            MTLRegion {
+                                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                                size: MTLSize {
+                                    width: 8,
+                                    height: 8,
+                                    depth: 1,
+                                },
                             },
-                        },
-                        0,
-                    );
+                            0,
+                        );
+                }
+                let mut expected = vec![0; actual.len()];
+                for row in 0..2 {
+                    let start = ((row + y as usize) * 8 + x as usize) * bytes_per_pixel;
+                    let source = row * 3 * bytes_per_pixel;
+                    expected[start..start + 3 * bytes_per_pixel]
+                        .copy_from_slice(&pixels[source..source + 3 * bytes_per_pixel]);
+                }
+                assert_eq!(actual, expected);
             }
-            let mut expected = vec![0; actual.len()];
-            for row in 0..2 {
-                let start = ((row + 3) * 8 + 2) * bytes_per_pixel;
-                let source = row * 3 * bytes_per_pixel;
-                expected[start..start + 3 * bytes_per_pixel]
-                    .copy_from_slice(&pixels[source..source + 3 * bytes_per_pixel]);
-            }
-            assert_eq!(actual, expected);
         }
         Ok(())
     }

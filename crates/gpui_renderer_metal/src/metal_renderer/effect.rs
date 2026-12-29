@@ -1160,31 +1160,23 @@ impl Effects {
             state.pipeline = Some(pipeline_ptr);
         }
         let workgroup_size = stage.workgroup_size;
-        let images = &self.images;
-        let sampler = self.sampler.as_ref();
-        let upload_buffers = &mut self.upload_buffers;
-        let used = &mut self.used;
-        #[cfg(test)]
-        let stats = &mut self.stats;
+        let mut resources = EffectResources {
+            device,
+            command_buffer,
+            target: *target,
+            snapshot,
+            textures,
+            image,
+            images: &self.images,
+            sampler: self.sampler.as_ref(),
+            upload_buffers: &mut self.upload_buffers,
+            used: &mut self.used,
+            bound_samplers: &mut state.bound_samplers,
+            #[cfg(test)]
+            stats: &mut self.stats,
+        };
         for (slot, binding) in bindings.iter().enumerate() {
-            bind_compute_resource(
-                device,
-                command_buffer,
-                encoder,
-                slot,
-                binding,
-                *target,
-                snapshot,
-                textures,
-                image,
-                images,
-                sampler,
-                upload_buffers,
-                used,
-                &mut state.bound_samplers,
-                #[cfg(test)]
-                stats,
-            )?;
+            bind_compute_resource(&mut resources, encoder, slot, binding)?;
         }
         encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
@@ -1422,32 +1414,29 @@ impl Effects {
         }
         let vertex_buffers = stage.vertex_buffers;
         let fragment_buffers = stage.fragment_buffers;
-        let images = &self.images;
-        let sampler = self.sampler.as_ref();
-        let upload_buffers = &mut self.upload_buffers;
-        let used = &mut self.used;
-        #[cfg(test)]
-        let stats = &mut self.stats;
+        let mut resources = EffectResources {
+            device,
+            command_buffer,
+            target: *target,
+            snapshot,
+            textures,
+            image,
+            images: &self.images,
+            sampler: self.sampler.as_ref(),
+            upload_buffers: &mut self.upload_buffers,
+            used: &mut self.used,
+            bound_samplers: &mut state.bound_samplers,
+            #[cfg(test)]
+            stats: &mut self.stats,
+        };
         for (slot, binding) in step.resources().iter().enumerate() {
             bind_draw_resource(
-                device,
-                command_buffer,
+                &mut resources,
                 encoder,
                 slot,
                 binding,
-                *target,
-                snapshot,
-                textures,
-                image,
-                images,
-                sampler,
-                upload_buffers,
-                used,
-                &mut state.bound_samplers,
                 vertex_buffers,
                 fragment_buffers,
-                #[cfg(test)]
-                stats,
             )?;
         }
         // SAFETY: The vertex shaders take no vertex buffers.
@@ -1595,18 +1584,42 @@ fn keep_if_needed<T: Clone + 'static>(used: &mut Option<Vec<Box<dyn Any>>>, obje
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn with_effect_texture(
-    binding: &EffectBinding,
+struct EffectResources<'a> {
+    device: &'a ProtocolObject<dyn MTLDevice>,
+    command_buffer: &'a CommandBuffer,
     target: EffectTarget,
-    snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
-    textures: &[PooledTexture],
-    image: Option<&Texture>,
-    images: &HashMap<*const EffectImage, CachedImage>,
-    used: &mut Option<Vec<Box<dyn Any>>>,
-    #[cfg(test)] stats: &mut EffectEncodeStats,
+    snapshot: Option<&'a ProtocolObject<dyn MTLTexture>>,
+    textures: &'a [PooledTexture],
+    image: Option<&'a Texture>,
+    images: &'a HashMap<*const EffectImage, CachedImage>,
+    sampler: Option<&'a Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    upload_buffers: &'a mut UploadBufferPool,
+    used: &'a mut Option<Vec<Box<dyn Any>>>,
+    bound_samplers: &'a mut u16,
+    #[cfg(test)]
+    stats: &'a mut EffectEncodeStats,
+}
+
+fn with_effect_texture(
+    resources: &mut EffectResources<'_>,
+    binding: &EffectBinding,
     bind: impl FnOnce(&ProtocolObject<dyn MTLTexture>),
 ) -> Result<()> {
+    let EffectResources {
+        target,
+        snapshot,
+        textures,
+        image,
+        images,
+        used,
+        #[cfg(test)]
+        stats,
+        device: _,
+        command_buffer: _,
+        sampler: _,
+        upload_buffers: _,
+        bound_samplers: _,
+    } = resources;
     let texture = |index: usize| textures.get(index).context("no such effect texture");
     match binding {
         EffectBinding::Frame | EffectBinding::FramePixel => {
@@ -1641,7 +1654,7 @@ fn with_effect_texture(
             keep_if_needed(used, tex);
             bind(tex);
         }
-        EffectBinding::Target => match target {
+        EffectBinding::Target => match *target {
             EffectTarget::Texture { index, mip } => {
                 texture(index)?.with_mip_view(
                     mip,
@@ -1670,23 +1683,11 @@ fn with_effect_texture(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 fn bind_compute_resource(
-    device: &ProtocolObject<dyn MTLDevice>,
-    command_buffer: &CommandBuffer,
+    resources: &mut EffectResources<'_>,
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     slot: usize,
     binding: &EffectBinding,
-    target: EffectTarget,
-    snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
-    textures: &[PooledTexture],
-    image: Option<&Texture>,
-    images: &HashMap<*const EffectImage, CachedImage>,
-    sampler: Option<&Retained<ProtocolObject<dyn MTLSamplerState>>>,
-    upload_buffers: &mut UploadBufferPool,
-    used: &mut Option<Vec<Box<dyn Any>>>,
-    bound_samplers: &mut u16,
-    #[cfg(test)] stats: &mut EffectEncodeStats,
 ) -> Result<()> {
     match binding {
         EffectBinding::Frame
@@ -1695,38 +1696,27 @@ fn bind_compute_resource(
         | EffectBinding::TextureMip(_, _)
         | EffectBinding::Image(_)
         | EffectBinding::Target => {
-            with_effect_texture(
-                binding,
-                target,
-                snapshot,
-                textures,
-                image,
-                images,
-                used,
-                #[cfg(test)]
-                stats,
-                |texture| {
-                    // SAFETY: Naga assigned each resource the slot of its binding number, and the
-                    // shader's author declares the types that the step's bindings document.
-                    unsafe {
-                        encoder.setTexture_atIndex(Some(texture), slot);
-                    }
-                },
-            )?;
+            with_effect_texture(resources, binding, |texture| {
+                // SAFETY: Naga assigned each resource the slot of its binding number, and the
+                // shader's author declares the types that the step's bindings document.
+                unsafe {
+                    encoder.setTexture_atIndex(Some(texture), slot);
+                }
+            })?;
         }
         EffectBinding::LinearSampler => {
             let bit = 1u16 << slot;
-            if (*bound_samplers & bit) == 0 {
-                let sampler = sampler.context("creating effect sampler")?;
-                keep_if_needed(used, sampler);
+            if (*resources.bound_samplers & bit) == 0 {
+                let sampler = resources.sampler.context("creating effect sampler")?;
+                keep_if_needed(resources.used, sampler);
                 // SAFETY: Validated `slot < MAX_SAMPLERS` and matches Naga's sampler slot.
                 unsafe {
                     encoder.setSamplerState_atIndex(Some(sampler), slot);
                 }
-                *bound_samplers |= bit;
+                *resources.bound_samplers |= bit;
                 #[cfg(test)]
                 {
-                    stats.sampler_binds += 1;
+                    resources.stats.sampler_binds += 1;
                 }
             }
         }
@@ -1743,19 +1733,19 @@ fn bind_compute_resource(
             }
             #[cfg(test)]
             {
-                stats.stage_buffer_binds += 1;
+                resources.stats.stage_buffer_binds += 1;
             }
         }
         EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
-            let (buffer, offset) = upload_buffers.upload(
-                device,
-                command_buffer,
+            let (buffer, offset) = resources.upload_buffers.upload(
+                resources.device,
+                resources.command_buffer,
                 values,
                 #[cfg(test)]
-                stats,
+                resources.stats,
             )?;
-            if used.is_some() {
-                keep_if_needed(used, &buffer.retain());
+            if resources.used.is_some() {
+                keep_if_needed(resources.used, &buffer.retain());
             }
             // SAFETY: `offset` is 256-byte aligned and points to the copied values in the pooled buffer.
             unsafe {
@@ -1763,32 +1753,20 @@ fn bind_compute_resource(
             }
             #[cfg(test)]
             {
-                stats.stage_buffer_binds += 1;
+                resources.stats.stage_buffer_binds += 1;
             }
         }
     }
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 fn bind_draw_resource(
-    device: &ProtocolObject<dyn MTLDevice>,
-    command_buffer: &CommandBuffer,
+    resources: &mut EffectResources<'_>,
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     slot: usize,
     binding: &EffectBinding,
-    target: EffectTarget,
-    snapshot: Option<&ProtocolObject<dyn MTLTexture>>,
-    textures: &[PooledTexture],
-    image: Option<&Texture>,
-    images: &HashMap<*const EffectImage, CachedImage>,
-    sampler: Option<&Retained<ProtocolObject<dyn MTLSamplerState>>>,
-    upload_buffers: &mut UploadBufferPool,
-    used: &mut Option<Vec<Box<dyn Any>>>,
-    bound_samplers: &mut u16,
     vertex_buffers: u32,
     fragment_buffers: u32,
-    #[cfg(test)] stats: &mut EffectEncodeStats,
 ) -> Result<()> {
     match binding {
         EffectBinding::Frame
@@ -1797,37 +1775,26 @@ fn bind_draw_resource(
         | EffectBinding::TextureMip(_, _)
         | EffectBinding::Image(_)
         | EffectBinding::Target => {
-            with_effect_texture(
-                binding,
-                target,
-                snapshot,
-                textures,
-                image,
-                images,
-                used,
-                #[cfg(test)]
-                stats,
-                |texture| {
-                    // SAFETY: As for compute steps. Naga assigned each resource the slot of its binding number.
-                    unsafe {
-                        encoder.setFragmentTexture_atIndex(Some(texture), slot);
-                    }
-                },
-            )?;
+            with_effect_texture(resources, binding, |texture| {
+                // SAFETY: As for compute steps. Naga assigned each resource the slot of its binding number.
+                unsafe {
+                    encoder.setFragmentTexture_atIndex(Some(texture), slot);
+                }
+            })?;
         }
         EffectBinding::LinearSampler => {
             let bit = 1u16 << slot;
-            if (*bound_samplers & bit) == 0 {
-                let sampler = sampler.context("creating effect sampler")?;
-                keep_if_needed(used, sampler);
+            if (*resources.bound_samplers & bit) == 0 {
+                let sampler = resources.sampler.context("creating effect sampler")?;
+                keep_if_needed(resources.used, sampler);
                 // SAFETY: Validated `slot < MAX_SAMPLERS` and matches Naga's sampler slot.
                 unsafe {
                     encoder.setFragmentSamplerState_atIndex(Some(sampler), slot);
                 }
-                *bound_samplers |= bit;
+                *resources.bound_samplers |= bit;
                 #[cfg(test)]
                 {
-                    stats.sampler_binds += 1;
+                    resources.stats.sampler_binds += 1;
                 }
             }
         }
@@ -1847,14 +1814,14 @@ fn bind_draw_resource(
                     encoder.setVertexBytes_length_atIndex(bytes, length, slot);
                     #[cfg(test)]
                     {
-                        stats.stage_buffer_binds += 1;
+                        resources.stats.stage_buffer_binds += 1;
                     }
                 }
                 if need_fragment {
                     encoder.setFragmentBytes_length_atIndex(bytes, length, slot);
                     #[cfg(test)]
                     {
-                        stats.stage_buffer_binds += 1;
+                        resources.stats.stage_buffer_binds += 1;
                     }
                 }
             }
@@ -1866,15 +1833,15 @@ fn bind_draw_resource(
             if !need_vertex && !need_fragment {
                 return Ok(());
             }
-            let (buffer, offset) = upload_buffers.upload(
-                device,
-                command_buffer,
+            let (buffer, offset) = resources.upload_buffers.upload(
+                resources.device,
+                resources.command_buffer,
                 values,
                 #[cfg(test)]
-                stats,
+                resources.stats,
             )?;
-            if used.is_some() {
-                keep_if_needed(used, &buffer.retain());
+            if resources.used.is_some() {
+                keep_if_needed(resources.used, &buffer.retain());
             }
             // SAFETY: `offset` is 256-byte aligned and points to the copied values in the pooled buffer.
             unsafe {
@@ -1882,14 +1849,14 @@ fn bind_draw_resource(
                     encoder.setVertexBuffer_offset_atIndex(Some(buffer), offset, slot);
                     #[cfg(test)]
                     {
-                        stats.stage_buffer_binds += 1;
+                        resources.stats.stage_buffer_binds += 1;
                     }
                 }
                 if need_fragment {
                     encoder.setFragmentBuffer_offset_atIndex(Some(buffer), offset, slot);
                     #[cfg(test)]
                     {
-                        stats.stage_buffer_binds += 1;
+                        resources.stats.stage_buffer_binds += 1;
                     }
                 }
             }
