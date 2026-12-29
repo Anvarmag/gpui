@@ -2381,43 +2381,39 @@ mod tests {
 
     #[test]
     fn pump_paint_and_input_preserves_wm_quit_and_skips_repost() -> anyhow::Result<()> {
-        std::thread::spawn(|| -> anyhow::Result<()> {
-            use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD as WAKE;
-            use std::time::Duration;
-            use windows::Win32::{
-                Foundation::WPARAM,
-                UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, WM_QUIT},
-            };
+        use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD as WAKE;
+        use std::time::Duration;
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, WM_QUIT},
+        };
 
-            let platform = super::WindowsPlatform::new(true)?;
-            let queue = &platform.inner.foreground;
-            // SAFETY: Post a quit message to this dedicated test thread's queue.
-            unsafe { PostQuitMessage(42) };
+        let platform = super::WindowsPlatform::new(true)?;
+        let queue = &platform.inner.foreground;
+        // SAFETY: Post a quit message to this dedicated test thread's queue.
+        unsafe { PostQuitMessage(42) };
 
-            let mut kept_pumping = true;
-            queue.handle_wake(Duration::ZERO, || {
-                kept_pumping = platform.inner.pump_paint_and_input();
-                kept_pumping
-            });
-            assert!(!kept_pumping);
+        let mut kept_pumping = true;
+        queue.handle_wake(Duration::ZERO, || {
+            kept_pumping = platform.inner.pump_paint_and_input();
+            kept_pumping
+        });
+        assert!(!kept_pumping);
 
-            let mut msg = MSG::default();
-            // SAFETY: Inspect only this thread's live platform window wake slot.
-            let reposted = unsafe {
-                PeekMessageW(&mut msg, Some(platform.handle), WAKE, WAKE, PM_REMOVE).as_bool()
-            };
-            assert!(!reposted);
+        let mut msg = MSG::default();
+        // SAFETY: Retrieve the preserved WM_QUIT from this test thread's queue.
+        let got = unsafe { PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() };
+        assert!(got);
+        assert_eq!(msg.message, WM_QUIT);
+        assert_eq!(msg.wParam, WPARAM(42));
 
-            // SAFETY: Retrieve the preserved WM_QUIT from this test thread's queue.
-            let got =
-                unsafe { PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool() };
-            assert!(got);
-            assert_eq!(msg.message, WM_QUIT);
-            assert_eq!(msg.wParam, WPARAM(42));
-            Ok(())
-        })
-        .join()
-        .expect("worker thread panicked")
+        // SAFETY: Inspect only this thread's live platform window wake slot.
+        let reposted = unsafe {
+            PeekMessageW(&mut msg, Some(platform.handle), WAKE, WAKE, PM_REMOVE).as_bool()
+        };
+        assert!(!reposted);
+
+        Ok(())
     }
 
     #[test]

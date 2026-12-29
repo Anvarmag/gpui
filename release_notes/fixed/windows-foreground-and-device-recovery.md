@@ -1,0 +1,1 @@
+gpui_platform_windows: Preserve quit requests during foreground work, stop pending drops when windows close, and release more GPU memory when minimized. Avoid sleeping on the UI thread during device recovery.

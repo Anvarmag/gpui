@@ -1491,7 +1491,7 @@ impl D3D11Renderer {
         }
         self.effects.release_transient();
         if let Some(devices) = &self.devices {
-            self.pipelines.shrink_buffers(&devices.device)?;
+            self.pipelines.shrink_buffers(&devices.device).log_err();
             let unbound = [None, None, None];
             // SAFETY: The immediate context is alive. Unbind the views and SRV slots
             // so replaced buffers and render targets flush immediately even when no window presents.
