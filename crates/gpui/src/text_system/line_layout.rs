@@ -2975,13 +2975,12 @@ impl<'a> VisualRow<'a> {
         if self.unwrapped_rtl_caret_edges().is_some() {
             return Some(self);
         }
-        if self.start.is_some() || self.end.is_some() || !self.layout.has_mixed_order() {
+        if self.start.is_some() || self.end.is_some() {
             return None;
         }
-        // Only a descending suffix that reaches the logical end has a free right edge.
-        // Use the cached order of each font run rather than walking every glyph on each key.
-        let start = self.rtl_right_index();
-        if index < start {
+        let mut tail = self.runs().flat_map(|(_, glyphs)| glyphs).rev();
+        let start = tail.next()?.index;
+        if index < start || tail.next()?.index < start || !self.layout.has_mixed_order() {
             return None;
         }
         let mut boundary = None;
