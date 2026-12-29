@@ -15345,4 +15345,25 @@ mod tests {
         assert!(range.start <= range.end, "inverted range: {range:?}");
     }
 
+    #[gpui::test]
+    fn uniform_list_can_slice_rows_in_a_tiny_viewport(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(32.));
+        let row = px(1. / 32.);
+        for flipped in [false, true] {
+            let handle = UniformListScrollHandle::new();
+            handle.scroll_to_bottom();
+            cx.draw(Point::default(), size(px(100.), row), |_, cx| {
+                let rows = [row; 5];
+                let list = uniform_list("rows", rows.len(), move |range, _, _| {
+                    rows[range].iter().map(|height| div().h(*height)).collect()
+                })
+                .track_scroll(&handle)
+                .y_flipped(flipped)
+                .size_full();
+                ScrollView::wrap(list, cx)
+            });
+            assert_eq!(handle.is_scrolled_to_end(), Some(true));
+        }
+    }
 }
