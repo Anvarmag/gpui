@@ -448,15 +448,15 @@ fn blend_strength_blocks(
         if *strengths == [0; 4] {
             continue;
         }
-        let strengths = each_channel(*strengths);
+        let weights = each_channel(strengths.map(&weight));
         let mut bytes = pixels.map(u32::to_le_bytes);
-        for ((byte, color), strength) in bytes
+        for ((byte, color), weight) in bytes
             .as_flattened_mut()
             .iter_mut()
             .zip(colors.as_flattened())
-            .zip(strengths.as_flattened())
+            .zip(weights.as_flattened())
         {
-            *byte = mix(*color, weight(*strength), *byte);
+            *byte = mix(*color, *weight, *byte);
         }
         *pixels = bytes.map(u32::from_le_bytes);
     }

@@ -630,6 +630,7 @@ impl PlacedCorner {
 
     /// The strengths in some of the `columns` where they change. They are computed in `memory` if
     /// the corner doesn't keep them, or mirrored there for a left corner.
+    #[inline(always)]
     fn strengths<'a>(&'a self, row: i32, columns: &Range<i32>, memory: &'a mut [u16]) -> &'a [u16] {
         if columns.is_empty() {
             return &[];
@@ -643,6 +644,9 @@ impl PlacedCorner {
         let strengths = &mut memory[..columns.len()];
         if corner.straight.is_empty() {
             corner.shape.compute_row(row, column, strengths);
+            if !self.is_right {
+                strengths.reverse();
+            }
         } else {
             let kept = if row >= 0 {
                 &corner.bent[(row * corner.outer + column) as usize..]
@@ -653,10 +657,9 @@ impl PlacedCorner {
             if self.is_right {
                 return kept;
             }
-            strengths.copy_from_slice(kept);
-        }
-        if !self.is_right {
-            strengths.reverse();
+            for (target, &source) in strengths.iter_mut().zip(kept.iter().rev()) {
+                *target = source;
+            }
         }
         strengths
     }
