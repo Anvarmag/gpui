@@ -410,6 +410,44 @@ fn switching_between_mouse_and_keyboard_draws_no_frame_without_hover_styles(
 }
 
 #[gpui::test]
+fn escape_after_touch_does_not_redraw_a_window_without_hover_styles(cx: &mut TestAppContext) {
+    let touch = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                let touch = TouchEvent {
+                    id: TouchId(1),
+                    phase,
+                    position: window.mouse_position(),
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                };
+                window.dispatch_event(PlatformInput::Touch(touch), cx);
+            }
+        });
+    };
+    let mut root = TestRoot::open(cx, false);
+    root.frames_after(touch);
+    assert!(root.cx.update(|window, _| window.last_input_was_touch()));
+    let frames = root.frames_after(|cx| cx.simulate_keystrokes("escape"));
+    assert_eq!(root.keys.get(), 1);
+    assert!(root.cx.update(|window, _| window.last_input_was_keyboard()));
+    assert_eq!(frames, 0);
+    let mut styled = TestRoot::open(cx, true);
+    let quads = |root: &mut TestRoot| {
+        root.cx
+            .update(|window, _| window.rendered_frame.scene.quads.len())
+    };
+    assert_eq!(quads(&mut styled), 1);
+    styled.frames_after(touch);
+    assert_eq!(quads(&mut styled), 0);
+    assert!(styled.frames_after(|cx| cx.simulate_keystrokes("escape")) > 0);
+    assert_eq!(quads(&mut styled), 0);
+    styled.frames_after(|cx| cx.simulate_mouse_move(at(12., 10.), None, Modifiers::none()));
+    assert_eq!(quads(&mut styled), 1);
+}
+
+#[gpui::test]
 fn a_key_press_ends_hover_listeners_and_tooltips_without_hover_styles(cx: &mut TestAppContext) {
     let hovered = Rc::new(Cell::new(false));
     let mut page = TestPage::open(cx)

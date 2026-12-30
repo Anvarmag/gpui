@@ -1,4 +1,4 @@
-use super::{InputModality, Window};
+use super::Window;
 use crate::{App, EntityId};
 use gpui_util::collections::FxHashSet;
 use std::{
@@ -43,8 +43,8 @@ impl Window {
     /// Draws a frame after a key press hid hover, or a mouse move showed it again, unless nothing
     /// on screen depends on it. Elements that the move reaches for the first time notify their
     /// views themselves.
-    pub(super) fn refresh_hover_readers(&mut self, previous: InputModality, cx: &App) {
-        if previous == InputModality::Touch || cx.has_active_drag() {
+    pub(super) fn refresh_hover_readers(&mut self, cx: &App) {
+        if cx.has_active_drag() {
             self.refresh();
         } else if self.has_hover_readers() {
             self.hover_readers.outdated = true;

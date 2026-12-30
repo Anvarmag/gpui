@@ -5881,7 +5881,12 @@ impl Window {
 
     /// Returns whether the last input event came from a touch screen.
     pub fn last_input_was_touch(&self) -> bool {
-        self.last_input_modality == InputModality::Touch
+        if self.last_input_modality == InputModality::Touch {
+            self.record_hover_reader();
+            true
+        } else {
+            false
+        }
     }
 
     /// The current state of the keyboard's capslock
@@ -9753,7 +9758,7 @@ impl Window {
                 event,
                 PlatformInput::KeyDown(_) | PlatformInput::MouseMove(_)
             ) {
-                self.refresh_hover_readers(old_modality, cx);
+                self.refresh_hover_readers(cx);
             } else {
                 self.refresh();
             }
@@ -10531,9 +10536,8 @@ impl Window {
                             modifiers: Modifiers::default(),
                         });
                         if self.last_input_modality != InputModality::Keyboard {
-                            let old_modality = self.last_input_modality;
                             self.last_input_modality = InputModality::Keyboard;
-                            self.refresh_hover_readers(old_modality, cx);
+                            self.refresh_hover_readers(cx);
                         }
                     }
                 }
