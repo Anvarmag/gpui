@@ -105,8 +105,8 @@ impl ShapedWordCache {
 }
 
 struct ShapedWordCacheState {
-    font_support: FxHashMap<FontId, FontWordCacheSupport>,
-    space_metrics: FxHashMap<(FontId, u32), SpaceMetricsEntry>,
+    font_support: FxHashMap<(FontId, CacheableLineKind), FontWordCacheSupport>,
+    space_metrics: FxHashMap<((FontId, u32), CacheableLineKind), SpaceMetricsEntry>,
     /// Fixed-size direct-mapped fingerprint table tracking words seen once so unique tokens
     /// never allocate cache entries.
     seen: Box<[u64; SEEN_FILTER_SLOTS]>,
@@ -470,7 +470,7 @@ pub(crate) fn is_plain_ltr_char(character: char) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CacheableLineKind {
     Ltr,
     Bidi,
@@ -1189,7 +1189,11 @@ impl ShapedWordCacheState {
         }
     }
 
-    fn insert_space_metrics(&mut self, font_key: (FontId, u32), entry: SpaceMetricsEntry) {
+    fn insert_space_metrics(
+        &mut self,
+        font_key: ((FontId, u32), CacheableLineKind),
+        entry: SpaceMetricsEntry,
+    ) {
         if self.space_metrics.len() >= MAX_SIZED_FONTS
             && !self.space_metrics.contains_key(&font_key)
         {
@@ -1321,7 +1325,10 @@ impl ShapedWordCache {
 
         {
             let cache = self.0.read();
-            cached_space = cache.space_metrics.get(&space_key).copied();
+            cached_space = cache
+                .space_metrics
+                .get(&(space_key, CacheableLineKind::Ltr))
+                .copied();
             if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
                 return WordLayoutOutcome::Skipped;
             }
@@ -1807,26 +1814,7 @@ impl ShapedWordCache {
                 }]
             }
         } else {
-            let mut runs = Vec::<ShapedRun>::with_capacity(4);
-            for g in &raw {
-                let glyphs = match runs.last_mut() {
-                    Some(run) if run.font_id == g.font_id => &mut run.glyphs,
-                    _ => {
-                        runs.push(ShapedRun {
-                            font_id: g.font_id,
-                            glyphs: ShapedGlyphs::with_capacity(raw.len()),
-                        });
-                        &mut runs.last_mut().unwrap().glyphs
-                    }
-                };
-                glyphs.push(ShapedGlyph {
-                    id: GlyphId(g.id as u32),
-                    position: point(px(g.x as f32), px(g.y)),
-                    index: g.index,
-                    is_emoji: g.is_emoji,
-                });
-            }
-            runs
+            fallback_glyph_runs(&raw)
         };
         let layout = LineLayout {
             runs,
@@ -1843,7 +1831,10 @@ impl ShapedWordCache {
         let cached_support;
         if let Some(mut cache) = self.0.try_write() {
             if cached_space.is_none() {
-                cached_space = cache.space_metrics.get(&space_key).copied();
+                cached_space = cache
+                    .space_metrics
+                    .get(&(space_key, CacheableLineKind::Ltr))
+                    .copied();
             }
             if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
                 return WordLayoutOutcome::LaidOut(layout);
@@ -1896,9 +1887,15 @@ impl ShapedWordCache {
                 );
                 return WordLayoutOutcome::LaidOut(layout);
             }
-            cached_support = cache.font_support.get(&font_id).copied();
+            cached_support = cache
+                .font_support
+                .get(&(font_id, CacheableLineKind::Ltr))
+                .copied();
             if matches!(cached_support, Some(FontWordCacheSupport::Unsupported)) {
-                cache.insert_space_metrics(space_key, SpaceMetricsEntry::Unsupported);
+                cache.insert_space_metrics(
+                    (space_key, CacheableLineKind::Ltr),
+                    SpaceMetricsEntry::Unsupported,
+                );
                 return WordLayoutOutcome::LaidOut(layout);
             }
         } else {
@@ -1915,7 +1912,12 @@ impl ShapedWordCache {
             let Some(space_glyph) = space_glyph else {
                 return FontWordCacheSupport::Unsupported;
             };
-            classify_font_word_cache_support(sized_font, space_glyph, has_custom_features)
+            classify_font_word_cache_support(
+                sized_font,
+                space_glyph,
+                has_custom_features,
+                CacheableLineKind::Ltr,
+            )
         });
         let computed = match (support, space_glyph) {
             (FontWordCacheSupport::Unsupported, _) | (_, None) => SpaceMetricsEntry::Unsupported,
@@ -1935,8 +1937,11 @@ impl ShapedWordCache {
             other => other,
         };
         if let Some(mut cache) = self.0.try_write() {
-            cache.font_support.entry(font_id).or_insert(support);
-            cache.insert_space_metrics(space_key, stored_entry);
+            cache
+                .font_support
+                .entry((font_id, CacheableLineKind::Ltr))
+                .or_insert(support);
+            cache.insert_space_metrics((space_key, CacheableLineKind::Ltr), stored_entry);
             if let SpaceMetricsEntry::Supported(space) = computed {
                 harvest_selected_words(
                     &mut cache,
@@ -1980,7 +1985,10 @@ impl ShapedWordCache {
 
         {
             let cache = self.0.read();
-            cached_space = cache.space_metrics.get(&ctx.space_key).copied();
+            cached_space = cache
+                .space_metrics
+                .get(&(ctx.space_key, CacheableLineKind::Bidi))
+                .copied();
             if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
                 return WordLayoutOutcome::Skipped;
             }
@@ -2658,26 +2666,7 @@ impl ShapedWordCache {
                 }]
             }
         } else {
-            let mut runs = Vec::<ShapedRun>::with_capacity(4);
-            for g in &raw {
-                let glyphs = match runs.last_mut() {
-                    Some(run) if run.font_id == g.font_id => &mut run.glyphs,
-                    _ => {
-                        runs.push(ShapedRun {
-                            font_id: g.font_id,
-                            glyphs: ShapedGlyphs::with_capacity(raw.len()),
-                        });
-                        &mut runs.last_mut().unwrap().glyphs
-                    }
-                };
-                glyphs.push(ShapedGlyph {
-                    id: GlyphId(g.id as u32),
-                    position: point(px(g.x as f32), px(g.y)),
-                    index: g.index,
-                    is_emoji: g.is_emoji,
-                });
-            }
-            runs
+            fallback_glyph_runs(&raw)
         };
         let layout = LineLayout {
             runs,
@@ -2698,7 +2687,10 @@ impl ShapedWordCache {
         let cached_support;
         if let Some(mut cache) = self.0.try_write() {
             if cached_space.is_none() {
-                cached_space = cache.space_metrics.get(&ctx.space_key).copied();
+                cached_space = cache
+                    .space_metrics
+                    .get(&(ctx.space_key, CacheableLineKind::Bidi))
+                    .copied();
             }
             if matches!(cached_space, Some(SpaceMetricsEntry::Unsupported)) {
                 return WordLayoutOutcome::LaidOut(layout);
@@ -2749,9 +2741,15 @@ impl ShapedWordCache {
                 }
                 return WordLayoutOutcome::LaidOut(layout);
             }
-            cached_support = cache.font_support.get(&ctx.font_id).copied();
+            cached_support = cache
+                .font_support
+                .get(&(ctx.font_id, CacheableLineKind::Bidi))
+                .copied();
             if matches!(cached_support, Some(FontWordCacheSupport::Unsupported)) {
-                cache.insert_space_metrics(ctx.space_key, SpaceMetricsEntry::Unsupported);
+                cache.insert_space_metrics(
+                    (ctx.space_key, CacheableLineKind::Bidi),
+                    SpaceMetricsEntry::Unsupported,
+                );
                 return WordLayoutOutcome::LaidOut(layout);
             }
         } else {
@@ -2766,7 +2764,12 @@ impl ShapedWordCache {
             let Some(space_glyph) = space_glyph else {
                 return FontWordCacheSupport::Unsupported;
             };
-            classify_font_word_cache_support(sized_font, space_glyph, ctx.has_custom_features)
+            classify_font_word_cache_support(
+                sized_font,
+                space_glyph,
+                ctx.has_custom_features,
+                CacheableLineKind::Bidi,
+            )
         });
         let computed = match (support, space_glyph) {
             (FontWordCacheSupport::Unsupported, _) | (_, None) => SpaceMetricsEntry::Unsupported,
@@ -2786,8 +2789,11 @@ impl ShapedWordCache {
             other => other,
         };
         if let Some(mut cache) = self.0.try_write() {
-            cache.font_support.entry(ctx.font_id).or_insert(support);
-            cache.insert_space_metrics(ctx.space_key, stored_entry);
+            cache
+                .font_support
+                .entry((ctx.font_id, CacheableLineKind::Bidi))
+                .or_insert(support);
+            cache.insert_space_metrics((ctx.space_key, CacheableLineKind::Bidi), stored_entry);
             if let SpaceMetricsEntry::Supported(space) = computed
                 && verify_bidi_spaces(&raw, ctx.font_id, space, line_width, plan)
             {
@@ -2811,7 +2817,11 @@ impl ShapedWordCache {
 
     #[cfg(test)]
     pub(crate) fn font_support(&self, font_id: FontId) -> Option<FontWordCacheSupport> {
-        self.0.read().font_support.get(&font_id).copied()
+        self.0
+            .read()
+            .font_support
+            .get(&(font_id, CacheableLineKind::Ltr))
+            .copied()
     }
 
     #[cfg(test)]
@@ -3377,6 +3387,23 @@ struct RawGlyph {
     x: f64,
     y: f32,
     is_emoji: bool,
+}
+
+fn fallback_glyph_runs(raw: &[RawGlyph]) -> Vec<ShapedRun> {
+    raw.chunk_by(|a, b| a.font_id == b.font_id)
+        .map(|run| ShapedRun {
+            font_id: run[0].font_id,
+            glyphs: run
+                .iter()
+                .map(|g| ShapedGlyph {
+                    id: GlyphId(u32::from(g.id)),
+                    position: point(px(g.x as f32), px(g.y)),
+                    index: g.index,
+                    is_emoji: g.is_emoji,
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// Extracts all glyphs from a single-font `CTLine`, returning `None` if Core Text emitted a
@@ -4195,6 +4222,7 @@ fn classify_font_word_cache_support(
     font: &CTFont,
     space_glyph: CGGlyph,
     has_custom_features: bool,
+    kind: CacheableLineKind,
 ) -> FontWordCacheSupport {
     const MORX: u32 = u32::from_be_bytes(*b"morx");
     const MORT: u32 = u32::from_be_bytes(*b"mort");
@@ -4230,7 +4258,7 @@ fn classify_font_word_cache_support(
 
     if let Some(gsub) = font.get_font_table(GSUB) {
         support = support.combine(
-            classify_opentype_table(gsub.bytes(), false, space_glyph)
+            classify_opentype_table(gsub.bytes(), false, space_glyph, kind)
                 .unwrap_or(FontWordCacheSupport::Unsupported),
         );
         if support == FontWordCacheSupport::Unsupported {
@@ -4239,7 +4267,7 @@ fn classify_font_word_cache_support(
     }
     if let Some(gpos) = font.get_font_table(GPOS) {
         support = support.combine(
-            classify_opentype_table(gpos.bytes(), true, space_glyph)
+            classify_opentype_table(gpos.bytes(), true, space_glyph, kind)
                 .unwrap_or(FontWordCacheSupport::Unsupported),
         );
     }
@@ -4558,6 +4586,7 @@ fn classify_opentype_table(
     bytes: &[u8],
     is_gpos: bool,
     space_glyph: u16,
+    kind: CacheableLineKind,
 ) -> Option<FontWordCacheSupport> {
     if u16_be(bytes, 0)? != 1 {
         return None;
@@ -4567,15 +4596,28 @@ fn classify_opentype_table(
     let fl = bytes.get(usize::from(u16_be(bytes, 6)?)..)?;
     let ll = bytes.get(usize::from(u16_be(bytes, 8)?)..)?;
 
-    // 1. Collect all feature indices reachable from plain LTR scripts.
     let mut feature_indices = SmallVec::<[u16; 32]>::new();
     for si in 0..usize::from(u16_be(sl, 0)?) {
         let rec_off = 2 + si * 6;
         let tag = sl.get(rec_off..rec_off + 4)?;
-        if !matches!(
-            tag,
-            b"DFLT" | b"latn" | b"grek" | b"cyrl" | b"copt" | b"hani" | b"kana" | b"hang"
-        ) {
+        let relevant = match kind {
+            CacheableLineKind::Ltr => matches!(
+                tag,
+                b"DFLT"
+                    | b"latn"
+                    | b"grek"
+                    | b"cyrl"
+                    | b"copt"
+                    | b"hani"
+                    | b"kana"
+                    | b"hang"
+                    | b"deva"
+                    | b"dev2"
+                    | b"thai"
+            ),
+            CacheableLineKind::Bidi => matches!(tag, b"DFLT" | b"latn" | b"hebr" | b"arab"),
+        };
+        if !relevant {
             continue;
         }
         let st = sl.get(usize::from(u16_be(sl, rec_off + 4)?)..)?;
@@ -6976,6 +7018,61 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fallback_runs_reserve_space_for_their_own_glyphs() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        for text in ["א ".repeat(64), "ก ".repeat(64)] {
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            let expected = layout_uncached(&fonts, &text, px(14.0), &runs);
+            let actual = fonts.layout_line(&text, px(14.0), &runs);
+            assert_layout_matches(&actual, &expected, &text);
+            let count = actual
+                .runs
+                .iter()
+                .map(|run| run.glyphs.len())
+                .sum::<usize>();
+            let capacity = actual
+                .runs
+                .into_iter()
+                .map(|run| run.glyphs.into_vec().capacity())
+                .sum::<usize>();
+            assert!(capacity <= 4 * count, "{capacity} slots for {count} glyphs");
+        }
+    }
+
+    #[test]
+    fn complex_scripts_reject_ligatures_across_spaces() {
+        let mut gsub = Vec::new();
+        let header = [1_u16, 0, 10, 30, 44];
+        let script = [1, 0, 0, 8, 4, 0, 0, 0xffff, 1, 0];
+        let feature = [1, 0x6c69, 0x6761, 8, 0, 1, 0];
+        let lookup = [1, 4, 4, 0, 1, 8];
+        let ligature = [1, 8, 1, 14, 1, 1, 3, 1, 4, 7, 2, 5];
+        for table in [&header[..], &script, &feature, &lookup, &ligature] {
+            gsub.extend(table.iter().flat_map(|value| value.to_be_bytes()));
+        }
+        for (tag, kind) in [
+            (b"latn", CacheableLineKind::Ltr),
+            (b"latn", CacheableLineKind::Bidi),
+            (b"deva", CacheableLineKind::Ltr),
+            (b"dev2", CacheableLineKind::Ltr),
+            (b"thai", CacheableLineKind::Ltr),
+            (b"hebr", CacheableLineKind::Bidi),
+            (b"arab", CacheableLineKind::Bidi),
+        ] {
+            gsub[12..16].copy_from_slice(tag);
+            assert_eq!(
+                super::classify_opentype_table(&gsub, false, 3, kind),
+                Some(FontWordCacheSupport::Unsupported),
+                "{tag:?}"
+            );
         }
     }
 }
