@@ -47,6 +47,7 @@ enum Pipeline {
 /// The shaders of effects that one device compiled, for all renderers that use it.
 #[derive(Default)]
 pub(super) struct EffectPipelines {
+    pub(super) cache: Option<wgpu::PipelineCache>,
     modules: FxHashMap<ShaderKey, Result<wgpu::ShaderModule, String>>,
     draws: FxHashMap<DrawKey, Result<Pipeline, String>>,
     computes: FxHashMap<ComputeKey, Result<Pipeline, String>>,
@@ -91,6 +92,8 @@ pub(super) struct Effects {
     groups: FxHashMap<wgpu::BindGroupLayout, FxHashMap<ResourceList, (wgpu::BindGroup, u64)>>,
     resource_scratch: ResourceList,
     uploads: Vec<Upload>,
+    spare_layers: Vec<wgpu::Texture>,
+    spare_upload: Option<Upload>,
     page: usize,
     alignment: usize,
     /// A copy of the frame. Only the parts below effects are kept up to date.
@@ -324,6 +327,8 @@ impl Effects {
             groups: Default::default(),
             resource_scratch: ResourceList::new(),
             uploads: Vec::new(),
+            spare_layers: Vec::new(),
+            spare_upload: None,
             page: 0,
             alignment: limits
                 .min_uniform_buffer_offset_alignment
@@ -438,6 +443,8 @@ impl Effects {
 
     /// Drops the textures that are only needed while a frame is drawn.
     pub(super) fn release_temporaries(&mut self) {
+        self.spare_layers.clear();
+        self.spare_upload = None;
         self.clear_views();
         self.uploads.clear();
         self.uploads.shrink_to_fit();
@@ -976,7 +983,14 @@ impl Effects {
                     "a kept image has one mip level"
                 );
                 let usage = effect_texture_usage(description.format);
-                new_texture(device, &description, usage)
+                let spare = self.spare_layers.pop();
+                spare
+                    .filter(|t| {
+                        t.width() == description.size[0]
+                            && t.height() == description.size[1]
+                            && t.format() == texture_format(description.format)
+                    })
+                    .unwrap_or_else(|| new_texture(device, &description, usage))
             }
             EffectContents::Steps { textures, steps } => {
                 anyhow::ensure!(
@@ -1505,7 +1519,46 @@ impl Effects {
         Self::cached_view(&mut self.views, texture, mip)
     }
 
+    pub(super) fn reserve_layer(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+        let cost = |[w, h]: [u32; 2]| u64::from((w * 4).next_multiple_of(256)) * u64::from(h);
+        let mut total = cost(size);
+        for layer in &self.spare_layers {
+            total += cost([layer.width(), layer.height()]);
+        }
+        if total > 7_400_000 || self.spare_layers.len() >= 2 || !self.images.is_empty() {
+            return;
+        }
+        let desc = EffectTexture {
+            size,
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        };
+        if desc
+            .validate(device.limits().max_texture_dimension_2d)
+            .is_ok()
+        {
+            self.spare_layers.push(new_texture(
+                device,
+                &desc,
+                effect_texture_usage(desc.format),
+            ));
+        }
+    }
+
+    pub(super) fn reserve_upload(&mut self, device: &wgpu::Device) {
+        if self.uploads.is_empty() && self.spare_upload.is_none() {
+            self.page = 0;
+            self.upload(device, &[], 0);
+            self.spare_upload = self.uploads.pop();
+        }
+    }
+
     fn upload(&mut self, device: &wgpu::Device, values: &[f32], size: usize) -> Resource {
+        if self.uploads.is_empty()
+            && let Some(spare) = self.spare_upload.take()
+        {
+            self.uploads.push(spare);
+        }
         let mut offset = 0;
         if let Some(upload) = self.uploads.get(self.page) {
             offset = upload.data.len().next_multiple_of(self.alignment);
@@ -1651,6 +1704,7 @@ impl EffectPipelines {
     /// Drops what was built from programs that are gone.
     fn release_programs(&mut self) {
         let Self {
+            cache: _,
             modules,
             draws,
             computes,
@@ -1676,12 +1730,15 @@ impl WantedPipeline {
         if let Some(pipeline) = pipelines.lock().get(&self.key) {
             return pipeline.clone().map_err(anyhow::Error::msg);
         }
+        let cache = pipelines.lock().cache.clone();
         let pipeline = self
             .module(pipelines, device)
             .and_then(|module| match &self.key {
-                PipelineKey::Draw(key) => draw_pipeline(device, self.source.label(), &module, key),
+                PipelineKey::Draw(key) => {
+                    draw_pipeline(device, self.source.label(), &module, key, cache.as_ref())
+                }
                 PipelineKey::Compute(key) => {
-                    compute_pipeline(device, self.source.label(), &module, key)
+                    compute_pipeline(device, self.source.label(), &module, key, cache.as_ref())
                 }
             });
         let mut pipelines = pipelines.lock();
@@ -1722,6 +1779,7 @@ fn compute_pipeline(
     label: &str,
     module: &wgpu::ShaderModule,
     (_, entry, entries): &ComputeKey,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Result<Pipeline, String> {
     checked(device, || {
         let (layout, bindings) = pipeline_layout(device, entries);
@@ -1731,7 +1789,7 @@ fn compute_pipeline(
             module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Pipeline::Compute(pipeline, bindings)
     })
@@ -1743,6 +1801,7 @@ fn draw_pipeline(
     label: &str,
     module: &wgpu::ShaderModule,
     (_, vertex, fragment, blend, format, depth, entries): &DrawKey,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Result<Pipeline, String> {
     checked(device, || {
         let (layout, bindings) = pipeline_layout(device, entries);
@@ -1784,7 +1843,7 @@ fn draw_pipeline(
             }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         Pipeline::Draw(pipeline, bindings)
     })
@@ -2214,6 +2273,62 @@ mod tests {
             assert_eq!(pixel(&rendered, 16, 32), BLUE);
             assert_eq!(pixel(&rendered, 48, 32), GREEN);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_resources_are_bounded_consumed_once_and_released() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let core = &mut renderer.core;
+        for width in [0, -1, 4097, 2048] {
+            core.prepare_transition(
+                TransitionResource::Layer,
+                Size {
+                    width: DevicePixels(width),
+                    height: DevicePixels(1446),
+                },
+            );
+        }
+        assert!(core.effects.spare_layers.is_empty());
+        let screen = Size {
+            width: DevicePixels(720),
+            height: DevicePixels(1536),
+        };
+        for _ in 0..2 {
+            core.prepare_transition(TransitionResource::Layer, screen);
+        }
+        assert_eq!(core.effects.spare_layers.len(), 1);
+        core.release_transient_attachments();
+        core.prepare_transition(TransitionResource::Uploads, screen);
+        let mapped = core
+            .staging_pool
+            .acquire(&core.resources.device, 128 * 1024)
+            .unwrap();
+        assert_eq!(mapped.size(), 128 * 1024);
+        core.staging_pool.return_mapped(mapped);
+        for resource in [
+            TransitionResource::Layer,
+            TransitionResource::Uniforms,
+            TransitionResource::Images,
+        ] {
+            for _ in 0..3 {
+                core.prepare_transition(resource, size());
+            }
+        }
+        assert_eq!(core.effects.spare_layers.len(), 2);
+        let buffer = core.effects.spare_upload.as_ref().unwrap().buffer.clone();
+        core.effects.upload(&core.resources.device, &[0.; 4], 16);
+        assert_eq!(core.effects.uploads[0].buffer, buffer);
+        assert!(core.effects.spare_upload.is_none());
+        let mut scene = Scene::default();
+        let kept = test_effects::kept_image(SIZE);
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(&mut scene, test_effects::keep(kept.clone()), 64.);
+        scene.finish();
+        renderer.render_scene_to_image(&scene, size())?;
+        assert_eq!(renderer.core.effects.spare_layers.len(), 1);
+        renderer.core.release_transient_attachments();
+        assert!(renderer.core.effects.spare_layers.is_empty());
         Ok(())
     }
 

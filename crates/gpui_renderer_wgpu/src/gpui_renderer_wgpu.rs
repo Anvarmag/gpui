@@ -21,4 +21,6 @@ pub use wgpu_atlas::*;
 pub use wgpu_context::*;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 pub use wgpu_renderer::WgpuHeadlessRenderer;
-pub use wgpu_renderer::{GpuContext, WgpuDrawOutcome, WgpuRenderer, WgpuSurfaceConfig};
+pub use wgpu_renderer::{
+    GpuContext, TransitionResource, WgpuDrawOutcome, WgpuRenderer, WgpuSurfaceConfig,
+};

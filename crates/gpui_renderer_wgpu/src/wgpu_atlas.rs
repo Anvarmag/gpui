@@ -93,6 +93,7 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     /// Dedicated textures of images that were released since the last frame.
     spare_textures: SpareAtlasPool<WgpuAtlasTexture>,
+    reserved: Option<wgpu::Texture>,
     frame: u64,
     image_strip: ImageUploadStrip,
     shelf_strips: ShelfUploadStaging,
@@ -144,6 +145,7 @@ impl WgpuAtlas {
                 color_texture_format,
                 storage: WgpuAtlasStorage::default(),
                 spare_textures: SpareAtlasPool::new(None),
+                reserved: None,
                 frame: 0,
                 image_strip: ImageUploadStrip::default(),
                 shelf_strips: ShelfUploadStaging::default(),
@@ -182,6 +184,14 @@ impl WgpuAtlas {
         textures.changes = AtlasChanges::default();
         textures.spare_textures.clear();
         textures.frame += 1;
+    }
+
+    pub(crate) fn reserve_image_page(&self) {
+        let textures = &mut self.state.borrow_mut().backend;
+        if textures.reserved.is_none() {
+            textures.reserved =
+                textures.create_texture(HALF_WIDTH_ATLAS_SIZE, textures.color_texture_format);
+        }
     }
 
     pub fn release_staging_buffers(&self) {
@@ -549,6 +559,7 @@ impl AtlasBackend for WgpuAtlasTextures {
     }
 
     fn release_spare_textures(&mut self) {
+        self.reserved = None;
         self.spare_textures.clear();
     }
 }
@@ -561,6 +572,7 @@ impl WgpuAtlasTextures {
     }
 
     fn reset_storage(&mut self) {
+        self.reserved = None;
         self.storage.clear();
         self.spare_textures.clear();
         self.reset_queued_bytes();
@@ -679,7 +691,17 @@ impl WgpuAtlasTextures {
                     .map(|spare| spare.texture)
             })
             .flatten();
-        let texture = match spare {
+        let texture = match spare.or_else(|| {
+            if !dedicated
+                && is_image
+                && kind == AtlasTextureKind::Polychrome
+                && size == HALF_WIDTH_ATLAS_SIZE
+            {
+                self.reserved.take()
+            } else {
+                None
+            }
+        }) {
             Some(texture) => texture,
             None => self.create_texture(size, format)?,
         };
@@ -2185,6 +2207,44 @@ mod tests {
         atlas.clear();
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reserved_image_page_survives_frames_but_not_a_reset() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let reserved = || atlas.state.borrow().backend.reserved.clone();
+        atlas.reserve_image_page();
+        atlas.clear();
+        assert!(reserved().is_none());
+        atlas.reserve_image_page();
+        gpui::PlatformAtlas::release_spare_textures(&atlas);
+        assert!(reserved().is_none());
+        atlas.reserve_image_page();
+        let texture = reserved().unwrap();
+        atlas.before_frame();
+        atlas.reserve_image_page();
+        assert_eq!(reserved().as_ref(), Some(&texture));
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let tile = atlas
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((size, Cow::Owned(vec![0; 64 * 64 * 4]))))
+            })?
+            .context("missing image")?;
+        assert!(reserved().is_none());
+        let state = atlas.state.borrow();
+        assert_eq!(
+            state.backend.storage.get(tile.texture_id).unwrap().texture,
+            texture
+        );
         Ok(())
     }
 

@@ -601,6 +601,9 @@ impl WgpuContext {
             );
         }
 
+        if adapter.get_info().backend == wgpu::Backend::Vulkan {
+            required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        }
         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
         let base_limits = if Self::requires_texture_instance_data(adapter) {
             wgpu::Limits::downlevel_webgl2_defaults()
@@ -1075,6 +1078,10 @@ impl WgpuContext {
     /// The device-wide error state, shared with renderers on this device.
     pub fn errors(&self) -> &Arc<DeviceErrorState> {
         &self.errors
+    }
+
+    pub fn install_pipeline_cache(&self, cache: wgpu::PipelineCache) {
+        self.pipelines.install(cache);
     }
 
     /// The render pipelines compiled on this device so far.

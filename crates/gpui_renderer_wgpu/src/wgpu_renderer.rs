@@ -246,6 +246,10 @@ impl Drop for CompileAhead {
 }
 
 impl SharedPipelines {
+    pub(crate) fn install(&self, cache: wgpu::PipelineCache) {
+        self.effects.lock().cache = Some(cache);
+    }
+
     fn get_or_create(
         &self,
         key: PipelineKey,
@@ -914,6 +918,57 @@ impl SurfaceFormats {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum TransitionResource {
+    Layer,
+    Uniforms,
+    Uploads,
+    Instances,
+    Images,
+}
+
+impl WgpuRenderer {
+    pub fn prepare_transition(&mut self, resource: TransitionResource) {
+        let size = self.viewport_size();
+        if let Some(core) = self.core_mut() {
+            core.prepare_transition(resource, size);
+        }
+    }
+}
+
+impl WgpuRendererCore {
+    fn prepare_transition(&mut self, resource: TransitionResource, size: Size<DevicePixels>) {
+        let [w, h] = [size.width.0 as u32, size.height.0 as u32];
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return;
+        }
+        match resource {
+            TransitionResource::Layer => {
+                self.effects.reserve_layer(&self.resources.device, [w, h]);
+            }
+            TransitionResource::Uniforms => self.effects.reserve_upload(&self.resources.device),
+            TransitionResource::Images => self.atlas.reserve_image_page(),
+            TransitionResource::Uploads => {
+                if let Some(mapped) = self
+                    .staging_pool
+                    .acquire(&self.resources.device, 128 * 1024)
+                {
+                    self.staging_pool.return_mapped(mapped);
+                }
+            }
+            TransitionResource::Instances => {
+                let target = 128 * 1024;
+                if !self.uses_texture_instance_data
+                    && self.instance_data_capacity < target
+                    && target <= self.instance_retention.max_capacity
+                {
+                    self.reallocate_instance_data(target);
+                }
+            }
+        }
+    }
+}
+
 #[cfg_attr(
     any(target_os = "linux", target_os = "freebsd"),
     expect(unreachable_pub, reason = "`WindowRenderer` wraps it")
@@ -952,7 +1007,7 @@ impl SurfaceRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        Self::new_with_options(gpu_context, window, config, compositor_gpu, false)
+        Self::new_with_options(gpu_context, window, config, compositor_gpu, false, |_| {})
     }
 
     /// Like [`new`](Self::new), but fails if this window creates the shared context and no GPU
@@ -967,16 +1022,17 @@ impl SurfaceRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        Self::new_with_options(gpu_context, window, config, compositor_gpu, true)
+        Self::new_with_options(gpu_context, window, config, compositor_gpu, true, |_| {})
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn new_with_options<W>(
+    pub fn new_with_options<W>(
         gpu_context: GpuContext,
         window: &W,
         config: WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
+        prepare: impl FnOnce(&WgpuContext),
     ) -> anyhow::Result<Self>
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
@@ -1010,6 +1066,7 @@ impl SurfaceRenderer {
                     compositor_gpu,
                     reject_software,
                 )?;
+                prepare(&context);
                 (surface, Some(context))
             }
         };
@@ -1632,6 +1689,7 @@ impl WgpuPipelines {
         let depth_format = self.depth_format;
 
         let shared = self.shared.clone();
+        let cache = shared.effects.lock().cache.clone();
         let pipeline_key = |name, target: &wgpu::ColorTargetState| PipelineKey {
             name,
             color_target: target.clone(),
@@ -1682,7 +1740,7 @@ impl WgpuPipelines {
                         }),
                         multisample: wgpu::MultisampleState::default(),
                         multiview_mask: None,
-                        cache: None,
+                        cache: cache.as_ref(),
                     })
                 })
             };
@@ -1934,7 +1992,7 @@ impl WgpuPipelines {
                         }),
                         multisample: wgpu::MultisampleState::default(),
                         multiview_mask: None,
-                        cache: None,
+                        cache: cache.as_ref(),
                     })
                 })
             };
@@ -2020,7 +2078,7 @@ impl WgpuPipelines {
                         }),
                         multisample: wgpu::MultisampleState::default(),
                         multiview_mask: None,
-                        cache: None,
+                        cache: cache.as_ref(),
                     })
                 },
             ));
