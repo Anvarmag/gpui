@@ -182,6 +182,7 @@ pub(super) struct Effects {
     shaders: Arc<SharedShaders>,
     local_shaders: FxHashMap<Program, Option<u32>>,
     shader_table: Vec<Option<Shaders>>,
+    free_shader_slots: Vec<u32>,
     local_generated: EffectPrograms,
     fixed: Option<FixedState>,
     snapshot: Option<Rc<Texture>>,
@@ -784,6 +785,7 @@ impl Effects {
             shaders,
             local_shaders: FxHashMap::default(),
             shader_table: Vec::new(),
+            free_shader_slots: Vec::new(),
             local_generated: EffectPrograms::default(),
             fixed: None,
             snapshot: None,
@@ -815,6 +817,7 @@ impl Effects {
         self.local_shaders.shrink_to_fit();
         self.shader_table.clear();
         self.shader_table.shrink_to_fit();
+        self.free_shader_slots = Vec::new();
         self.local_generated = EffectPrograms::default();
         self.fixed = None;
         self.release_transient();
@@ -1297,6 +1300,10 @@ impl Effects {
 
     fn insert_local_shader(&mut self, program: Program, shaders: Option<Shaders>) -> Option<u32> {
         let slot = shaders.map(|shaders| {
+            if let Some(idx) = self.free_shader_slots.pop() {
+                self.shader_table[idx as usize] = Some(shaders);
+                return idx;
+            }
             let idx = self.shader_table.len() as u32;
             self.shader_table.push(Some(shaders));
             idx
@@ -1312,14 +1319,14 @@ impl Effects {
             return;
         }
         let shader_table = &mut self.shader_table;
+        let free_shader_slots = &mut self.free_shader_slots;
         let local_shaders = &mut self.local_shaders;
         self.local_generated.release(|source| {
             local_shaders.retain(|program, idx| {
                 if program.source == source {
-                    if let Some(idx) = *idx
-                        && let Some(slot) = shader_table.get_mut(idx as usize)
-                    {
-                        *slot = None;
+                    if let Some(idx) = *idx {
+                        shader_table[idx as usize] = None;
+                        free_shader_slots.push(idx);
                     }
                     false
                 } else {
@@ -1329,6 +1336,7 @@ impl Effects {
         });
         if local_shaders.is_empty() {
             shader_table.clear();
+            free_shader_slots.clear();
         }
         let EffectShaders {
             programs,
@@ -1615,7 +1623,7 @@ impl Effects {
             if pass.target != TargetBinding::View(frame_rtv_ptr) {
                 pass.target = TargetBinding::Unknown;
             }
-            pass.clear_ps_srv_cache();
+            pass.unbind_draw_srvs(gpu.context);
         }
     }
 
@@ -1688,7 +1696,7 @@ impl Effects {
             Some(first) => first,
             None => {
                 if let Err(error) = self.allocate_into(
-                    gpu.device,
+                    gpu,
                     &effect.textures,
                     &effect.steps,
                     &mut textures,
@@ -1771,7 +1779,7 @@ impl Effects {
 
     fn allocate_into(
         &mut self,
-        device: &ID3D11Device,
+        gpu: GpuContext<'_>,
         descriptions: &[EffectTexture],
         steps: &[EffectStep],
         out: &mut Vec<Rc<Texture>>,
@@ -1779,7 +1787,7 @@ impl Effects {
         frame_rtv_ptr: usize,
     ) -> Result<()> {
         let mut evicted = false;
-        let create = |description| Texture::for_effect(device, description).map(Rc::new);
+        let create = |description| Texture::for_effect(gpu.device, description).map(Rc::new);
         let result =
             self.pool
                 .allocate_slots_into(descriptions, steps, out, || evicted = true, create);
@@ -1787,7 +1795,7 @@ impl Effects {
             if pass.target != TargetBinding::View(frame_rtv_ptr) {
                 pass.target = TargetBinding::Unknown;
             }
-            pass.clear_ps_srv_cache();
+            pass.unbind_draw_srvs(gpu.context);
         }
         result
     }
@@ -1865,7 +1873,7 @@ impl Effects {
                 let scope = self.pool.push_scope();
                 let mut scratch = self.take_texture_scratch();
                 let result = self
-                    .allocate_into(gpu.device, textures, steps, &mut scratch, pass, 0)
+                    .allocate_into(gpu, textures, steps, &mut scratch, pass, 0)
                     .and_then(|()| {
                         let sources = Sources {
                             textures: &scratch,
@@ -4566,7 +4574,7 @@ mod tests {
     #[test]
     fn what_a_generated_shader_compiled_goes_with_it() -> Result<()> {
         let mut renderer = test_renderer(64, 64)?;
-        let [program, kept] = ["color", "color.grba"].map(test_effects::generated);
+        let [program, kept] = ["color", "color.rbga"].map(test_effects::generated);
         let [gone, stays] = [&program, &kept].map(|program| Arc::as_ptr(program) as usize);
         for program in [&program, &kept] {
             render(
@@ -4588,6 +4596,17 @@ mod tests {
         render(&mut renderer, &scene([]))?;
         assert_eq!(known(&renderer, gone), (false, false));
         assert_eq!(known(&renderer, stays), (true, true));
+        let replacement = test_effects::generated("color");
+        let image = render(
+            &mut renderer,
+            &scene([
+                test_effects::generated_fill(&replacement, 0..1, SIZE),
+                test_effects::generated_fill(&kept, 1..2, SIZE),
+            ]),
+        )?;
+        assert_eq!(pixel(&image, 16, 32), GREEN);
+        assert_eq!(pixel(&image, 48, 32), BLUE);
+        assert_eq!(renderer.effects.shader_table.len(), 2);
         Ok(())
     }
 
