@@ -5702,7 +5702,6 @@ mod tests {
                     .expect("test atlas backed by SharedAtlas exposes images_generation");
                 assert_eq!(cache.cached_frame_tile(key, gen0), Some(tile));
 
-                // Removing the tile from the shared atlas advances `images_generation`, invalidating the hit.
                 atlas.remove(&params.into());
                 let gen1 = atlas.images_generation().expect("generation after remove");
                 assert_ne!(gen1, gen0);

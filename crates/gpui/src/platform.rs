@@ -2673,8 +2673,6 @@ pub trait PlatformAtlas {
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
 
-    /// Advances whenever an image tile is removed or the atlas is cleared.
-    /// Returns `None` when the backend is unavailable or does not track image generations.
     #[doc(hidden)]
     fn images_generation(&self) -> Option<u64> {
         None
@@ -2688,7 +2686,6 @@ pub trait PlatformAtlas {
 
 #[doc(hidden)]
 pub trait AtlasBackend {
-    /// Whether [`Self::is_available`] always returns `true`.
     const ALWAYS_AVAILABLE: bool = true;
 
     fn max_texture_dimension(&self) -> DevicePixels {
@@ -5625,21 +5622,17 @@ mod atlas_tests {
         atlas.get_or_insert_with(img2.clone(), &mut build)?;
         assert_eq!(atlas.images_generation(), Some(gen0));
 
-        // Removing a glyph must not disturb image generation.
         atlas.remove(&glyph);
         assert_eq!(atlas.images_generation(), Some(gen0));
 
-        // Removing an image advances generation.
         atlas.remove(&img1);
         let gen1 = atlas.images_generation().expect("gen after remove");
         assert_ne!(gen1, gen0);
 
-        // `remove_where` removing an image advances generation.
         atlas.remove_where(&mut |k| *k == img2);
         let gen2 = atlas.images_generation().expect("gen after remove_where");
         assert_ne!(gen2, gen1);
 
-        // Clearing advances generation.
         atlas.state.borrow_mut().clear(|_| {});
         let gen3 = atlas.images_generation().expect("gen after clear");
         assert_ne!(gen3, gen2);

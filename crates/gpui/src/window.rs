@@ -2306,9 +2306,6 @@ impl WindowGlyphCache {
         Some(is_visible(&bounds, mask).then_some((bounds, tile)))
     }
 
-    /// Probes the hot glyph cache for a single glyph without iterator or inserter overhead.
-    /// Returns `Some(Some((bounds, tile)))` on a visible hot hit, `Some(None)` on a clipped or
-    /// empty hot hit, and `None` on a cache miss.
     #[inline(always)]
     fn resolve_hot_single_glyph(
         &mut self,
@@ -4708,9 +4705,6 @@ impl Window {
         let scale_factor = self.platform_window.scale_factor() * self.content_scale;
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
-            self.sync_snapped_content_mask();
-            self.last_subpixel_font.set(None);
-            self.cached_single_glyph = None;
             if let Some(layout_engine) = self.layout_engine.as_mut() {
                 layout_engine.clear_layout_cache();
             }
@@ -7098,6 +7092,8 @@ impl Window {
             let clip = clip.intersect(self.content_clip());
             let previous_end = self.content_clip_end.replace(clip.max);
             let previous_snapped = self.snapped_content_mask;
+            let previous_scale = self.scale_factor;
+            let previous_viewport = self.viewport_size;
             self.content_mask_stack.push(clip.content_mask());
             self.snapped_content_mask = ContentMask {
                 bounds: Self::cover_clip(clip, self.scale_factor),
@@ -7117,7 +7113,11 @@ impl Window {
             }
             self.content_mask_stack.pop();
             self.content_clip_end = previous_end;
-            self.snapped_content_mask = previous_snapped;
+            if self.scale_factor == previous_scale && self.viewport_size == previous_viewport {
+                self.snapped_content_mask = previous_snapped;
+            } else {
+                self.sync_snapped_content_mask();
+            }
             result
         } else {
             f(self)
@@ -19162,6 +19162,30 @@ mod tests {
     }
 
     #[gpui::test]
+    fn outer_clip_tracks_zoom_changed_inside_a_nested_clip(cx: &mut TestAppContext) {
+        let window = &mut cx.add_empty_window();
+        window.draw(Point::default(), size(px(100.), px(100.)), |_, _| {
+            canvas(
+                |_, _, _| {},
+                |_, _, window, cx| {
+                    let outer = Bounds::new(Point::default(), size(px(40.), px(40.)));
+                    let inner = Bounds::new(Point::default(), size(px(10.), px(10.)));
+                    window.with_content_mask(Some(ContentMask { bounds: outer }), |window| {
+                        window.with_content_mask(Some(ContentMask { bounds: inner }), |window| {
+                            window.set_content_scale(2., cx);
+                        });
+                        window.paint_quad(crate::fill(outer, crate::red()));
+                    });
+                },
+            )
+            .size_full()
+        });
+        let quads = window.update(|window, _| window.painted_quads());
+        let width = window.update(|window, _| px(40.).scale(window.scale_factor()));
+        assert_eq!(quads[0].content_mask.bounds.size.width, width);
+    }
+
+    #[gpui::test]
     fn test_empty_content_masks_remain_empty_when_snapped(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let viewport = ContentMask {
@@ -24074,7 +24098,6 @@ mod window_handle_root_tests {
                                             )
                                             .unwrap();
                                     });
-                                    // Outside the clip: must be culled even on hot cache hit.
                                     window
                                         .paint_glyph(
                                             point(px(500.), px(20.)),

@@ -2,6 +2,7 @@ use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
     ops::Range,
+    rc::{Rc, Weak},
 };
 
 use gpui_util::collections::FxHasher;
@@ -600,11 +601,15 @@ pub struct FrameDamage {
     painted_retention: BufferRetention,
     scratch: DamageScratch,
     effect_images: EffectImages,
-    last_scene_id: u64,
-    last_effects: Vec<(super::DrawOrder, u64)>,
+    last_effects: Vec<RecordedEffect>,
     /// What changed in each of the latest frames, one per buffer of the swap chain.
     /// The buffer about to be drawn into was last drawn that many frames ago.
     recent: VecDeque<Damage>,
+}
+
+struct RecordedEffect {
+    data: Weak<dyn std::any::Any>,
+    content_key: u64,
 }
 
 const MAX_FILTERS_TO_SCAN: usize = 16;
@@ -637,11 +642,18 @@ struct FilterNode<'a> {
 }
 
 impl FrameDamage {
-    pub(super) fn recorded_effects(&self, scene: &Scene) -> Option<&[(super::DrawOrder, u64)]> {
-        (scene.finish_id != 0
-            && self.last_scene_id == scene.finish_id
-            && self.last_effects.len() == scene.customs.len())
-        .then_some(self.last_effects.as_slice())
+    pub(super) fn recorded_effects(
+        &self,
+        scene: &Scene,
+    ) -> Option<impl Iterator<Item = (super::DrawOrder, u64)>> {
+        if self.last_effects.len() != scene.customs.len() {
+            return None;
+        }
+        let pairs = self.last_effects.iter().zip(&scene.customs);
+        pairs
+            .clone()
+            .all(|(saved, custom)| std::ptr::addr_eq(saved.data.as_ptr(), Rc::as_ptr(&custom.data)))
+            .then(|| pairs.map(|(saved, custom)| (custom.order, saved.content_key)))
     }
 
     #[doc(hidden)]
@@ -780,8 +792,7 @@ impl FrameDamage {
         self.painted_retention.reset();
         self.scratch = DamageScratch::default();
         self.effect_images = EffectImages::default();
-        self.last_scene_id = 0;
-        self.last_effects.clear();
+        self.last_effects = Vec::new();
     }
 
     /// Records `scene` as the next frame and returns the regions to redraw in a buffer
@@ -824,7 +835,6 @@ impl FrameDamage {
             self.painted = Vec::new();
             self.painted_retention.reset();
             self.scratch = DamageScratch::default();
-            self.last_scene_id = 0;
             self.last_effects.clear();
         } else {
             self.batches.clear();
@@ -837,7 +847,6 @@ impl FrameDamage {
                 &mut self.scratch.next_painted,
                 &mut self.last_effects,
             );
-            self.last_scene_id = scene.finish_id;
         }
         let measure = regions_in_order(scene, &self.batches);
         if buffer_count == 0
@@ -906,7 +915,7 @@ fn painted_in_order(
     batches: &[PrimitiveBatch],
     kept: &CanonicalKeptImages,
     painted: &mut Vec<Painted>,
-    recorded_effects: &mut Vec<(super::DrawOrder, u64)>,
+    recorded_effects: &mut Vec<RecordedEffect>,
 ) {
     painted.clear();
     painted.reserve(scene.len());
@@ -953,7 +962,10 @@ fn painted_in_order(
                 for custom in &scene.customs[range.clone()] {
                     if let Some(placed) = custom.effect() {
                         let content_key = placed.content_key_with(kept);
-                        recorded_effects.push((custom.order, content_key));
+                        recorded_effects.push(RecordedEffect {
+                            data: Rc::downgrade(&custom.data),
+                            content_key,
+                        });
                         painted.push(unmeasured(key(7, &content_key)));
                     }
                 }

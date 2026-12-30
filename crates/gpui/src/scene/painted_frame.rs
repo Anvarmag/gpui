@@ -33,17 +33,12 @@ impl PaintedFrame {
         self.record_inner(scene, None)
     }
 
-    /// Like [`Self::record`], reusing effect content keys that `damage` already computed for
-    /// this finished `scene`.
+    #[doc = "Records this frame, reusing content keys for unchanged backdrop effects."]
     pub fn record_with_damage(&mut self, scene: &Scene, damage: &super::FrameDamage) -> bool {
-        self.record_inner(scene, damage.recorded_effects(scene))
+        self.record_inner(scene, Some(damage))
     }
 
-    fn record_inner(
-        &mut self,
-        scene: &Scene,
-        precomputed_effects: Option<&[(DrawOrder, u64)]>,
-    ) -> bool {
+    fn record_inner(&mut self, scene: &Scene, damage: Option<&super::FrameDamage>) -> bool {
         if has_outside_content(scene) {
             self.recorded = false;
             return false;
@@ -56,8 +51,8 @@ impl PaintedFrame {
         record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
         record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
         self.effects.clear();
-        if let Some(precomputed) = precomputed_effects {
-            self.effects.extend_from_slice(precomputed);
+        if let Some(precomputed) = damage.and_then(|damage| damage.recorded_effects(scene)) {
+            self.effects.extend(precomputed);
         } else {
             let kept = self.kept_images.get_mut();
             kept.populate(scene);
@@ -781,7 +776,7 @@ mod tests {
             s
         };
 
-        let first = build(&img_a, 0.);
+        let mut first = build(&img_a, 0.);
         let equivalent = build(&img_b, 0.);
         let moved = build(&img_b, 16.);
 
@@ -803,12 +798,15 @@ mod tests {
         assert!(via_damage.matches(&equivalent));
         assert!(!via_damage.matches(&moved));
 
-        // Recording a different scene whose finish_id does not match `damage` falls back cleanly.
         assert!(via_damage.record_with_damage(&moved, &damage));
         assert!(via_damage.matches(&moved));
         assert!(!via_damage.matches(&first));
 
-        // After `damage.reset()`, `record_with_damage` falls back cleanly as well.
+        let original = std::mem::replace(&mut first.customs, moved.customs.clone());
+        assert!(via_damage.record_with_damage(&first, &damage));
+        assert!(via_damage.matches(&moved));
+        first.customs = original;
+
         damage.reset();
         assert!(via_damage.record_with_damage(&first, &damage));
         assert!(via_damage.matches(&equivalent));

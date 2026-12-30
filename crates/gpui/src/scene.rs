@@ -53,14 +53,9 @@ use std::{
     marker::PhantomData,
     ops::Range,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
-
-static NEXT_SCENE_FINISH_ID: AtomicU64 = AtomicU64::new(1);
 
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
@@ -236,7 +231,6 @@ struct SceneRetention {
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) effect_environment: (f32, crate::WindowAppearance),
-    pub(crate) finish_id: u64,
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
@@ -848,9 +842,6 @@ impl Scene {
         self.push_primitive(primitive, order);
     }
 
-    /// Appends a single already-visible unit-transformed glyph sprite directly into the open
-    /// `DirectLayer`, avoiding per-glyph `Primitive` enum wrapping and `DirectSpriteInserter`
-    /// setup. Returns `false` if the scene is not in a direct-layer root state.
     #[inline(always)]
     pub(crate) fn push_direct_glyph_sprite<S: GlyphSprite>(
         &mut self,
@@ -1449,7 +1440,6 @@ impl Scene {
 
     pub fn finish(&mut self) {
         self.has_activity = true;
-        self.finish_id = NEXT_SCENE_FINISH_ID.fetch_add(1, Ordering::Relaxed);
         debug_assert!(
             self.layer_stack.is_empty() && self.direct_layer.is_none(),
             "unbalanced scene layers"
