@@ -398,10 +398,10 @@ impl PartialEq for Hsla {
     fn eq(&self, other: &Self) -> bool {
         // Match total_cmp for signed zero and NaN payloads without ordering the channels.
         let Self { h, s, l, a } = self;
-        h.to_bits() == other.h.to_bits()
-            && s.to_bits() == other.s.to_bits()
-            && l.to_bits() == other.l.to_bits()
-            && a.to_bits() == other.a.to_bits()
+        (h.to_bits() == other.h.to_bits())
+            & (s.to_bits() == other.s.to_bits())
+            & (l.to_bits() == other.l.to_bits())
+            & (a.to_bits() == other.a.to_bits())
     }
 }
 
@@ -877,19 +877,12 @@ impl std::fmt::Debug for Background {
 }
 
 impl Background {
-    /// Branchless equality matching [`PartialEq`] for [`Background`], allowing SIMD comparison
-    /// across contiguous color channels without short-circuiting per field.
     #[inline(always)]
     pub(crate) fn branchless_eq(&self, other: &Self) -> bool {
         #[inline(always)]
-        fn hsla_eq(a: Hsla, b: Hsla) -> bool {
-            let Hsla { h, s, l, a: alpha } = a;
-            (h == b.h) & (s == b.s) & (l == b.l) & (alpha == b.a)
-        }
-        #[inline(always)]
         fn stop_eq(a: LinearColorStop, b: LinearColorStop) -> bool {
             let LinearColorStop { color, percentage } = a;
-            hsla_eq(color, b.color)
+            (color == b.color)
                 & (canonical_float_bits(percentage) == canonical_float_bits(b.percentage))
         }
         let Self {
@@ -902,7 +895,7 @@ impl Background {
         } = self;
         (*tag == other.tag)
             & (*color_space == other.color_space)
-            & hsla_eq(*solid, other.solid)
+            & (*solid == other.solid)
             & (canonical_float_bits(*gradient_angle_or_pattern_height)
                 == canonical_float_bits(other.gradient_angle_or_pattern_height))
             & stop_eq(colors[0], other.colors[0])

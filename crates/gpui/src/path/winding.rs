@@ -78,7 +78,6 @@ pub(crate) struct PathTiles {
     /// Every tile's curve list, concatenated.
     curves: Vec<PathCurve>,
     geometry_key: OnceLock<u64>,
-    /// Cached `NaN` scan: `0` = unchecked, `1` = no `NaN`, `2` = contains `NaN`.
     no_nan: AtomicU8,
 }
 
@@ -89,17 +88,13 @@ fn f32_nan_bits(value: f32) -> u32 {
 
 impl PartialEq for PathTiles {
     fn eq(&self, other: &Self) -> bool {
-        if std::ptr::eq(self, other) && self.has_no_nan() {
-            return true;
+        if std::ptr::eq(self, other) {
+            return self.has_no_nan();
         }
-        if self.tiles.len() != other.tiles.len() || self.curves.len() != other.curves.len() {
-            return false;
-        }
-        let bounds_eq = (self.bounds.origin.x.0 == other.bounds.origin.x.0)
-            & (self.bounds.origin.y.0 == other.bounds.origin.y.0)
-            & (self.bounds.size.width.0 == other.bounds.size.width.0)
-            & (self.bounds.size.height.0 == other.bounds.size.height.0);
-        if !bounds_eq {
+        if self.tiles.len() != other.tiles.len()
+            || self.curves.len() != other.curves.len()
+            || self.bounds != other.bounds
+        {
             return false;
         }
         for (a, b) in self.tiles.iter().zip(&other.tiles) {
@@ -167,10 +162,7 @@ impl PathTiles {
             2 => return false,
             _ => {}
         }
-        let mut nan = f32_nan_bits(self.bounds.origin.x.0)
-            | f32_nan_bits(self.bounds.origin.y.0)
-            | f32_nan_bits(self.bounds.size.width.0)
-            | f32_nan_bits(self.bounds.size.height.0);
+        let mut nan = 0;
         for tile in &self.tiles {
             let PathTile {
                 paint: _,
@@ -2392,8 +2384,11 @@ mod tests {
 
         let mut nan_bounds = bin(&square(1.0, 2.0, 10.0, 11.0).data.curves, false, 1.0);
         nan_bounds.bounds.origin.x = ScaledPixels(f32::NAN);
-        assert_ne!(nan_bounds, nan_bounds);
-        assert_eq!(nan_bounds.no_nan.load(Ordering::Relaxed), 2);
+        let mut same_nan_bounds = bin(&square(1.0, 2.0, 10.0, 11.0).data.curves, false, 1.0);
+        same_nan_bounds.bounds.origin.x = ScaledPixels(f32::NAN);
+        assert_eq!(nan_bounds, nan_bounds);
+        assert_eq!(nan_bounds, same_nan_bounds);
+        assert_eq!(nan_bounds.no_nan.load(Ordering::Relaxed), 1);
 
         let mut nan_curve = bin(&square(1.0, 2.0, 10.0, 11.0).data.curves, false, 1.0);
         nan_curve.curves[0].sign = f32::NAN;

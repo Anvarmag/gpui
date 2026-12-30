@@ -66,7 +66,6 @@ impl BackdropEffect {
             })
     }
 
-    /// Whether any step binds an [`EffectContents::Kept`] image.
     pub(crate) fn uses_kept_images(&self) -> bool {
         self.steps.iter().any(|step| {
             step.bindings().iter().any(|binding| {
@@ -532,9 +531,6 @@ struct KeptWriter {
     bounds: Bounds<ScaledPixels>,
     clip: Bounds<ScaledPixels>,
     writer_key: u64,
-    /// `(custom_index, writer_step_index, prefix_hasher)` when this effect touches a single kept
-    /// image — as the kept write target of one step — letting `content_key` finish without
-    /// re-hashing the prefix before the kept binding.
     prefix: Option<(usize, usize, EffectHasher)>,
 }
 
@@ -574,9 +570,6 @@ impl CanonicalKeptImages {
             let clip = placed.clip.bounds;
             let mut writer_key = None;
 
-            // Check whether this effect touches exactly one kept image — as the kept write target
-            // of a single step — which lets us reuse the prefix hasher across both `writer_key`
-            // and `content_key` (including multi-step effects such as `keep_frag` + `clear_frag`).
             let mut kept_binding_count = 0usize;
             let mut kept_write_count = 0usize;
             for step in &placed.effect.steps {
@@ -1913,8 +1906,6 @@ mod tests {
 
         let mut scene = Scene::default();
         let mut images = Vec::new();
-        // 12 identical 2-step writers cross `LINEAR_SEEN_LIMIT` (8) into the `seen_counts` map
-        // path and exercise the multi-step `[keep -> Kept, clear -> Frame]` prefix hasher.
         for _ in 0..12 {
             let img = Rc::new(EffectImage {
                 texture: tex,

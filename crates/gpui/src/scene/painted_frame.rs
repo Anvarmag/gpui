@@ -9,7 +9,7 @@ use super::{
     Underline,
 };
 use crate::{
-    AtlasTile, BackdropEffect, Bounds, Corners, Edges, Hsla, ScaledPixels, TransformationMatrix,
+    AtlasTextureId, AtlasTile, BackdropEffect, Bounds, Corners, Edges, Point, ScaledPixels, Size,
     effect::{CanonicalKeptImages, EffectImages},
 };
 
@@ -263,64 +263,64 @@ impl PaintedFrame {
 
 #[inline(always)]
 fn bounds_eq(a: Bounds<ScaledPixels>, b: Bounds<ScaledPixels>) -> bool {
-    (a.origin.x.0 == b.origin.x.0)
-        & (a.origin.y.0 == b.origin.y.0)
-        & (a.size.width.0 == b.size.width.0)
-        & (a.size.height.0 == b.size.height.0)
+    let Bounds {
+        origin: Point { x, y },
+        size: Size { width, height },
+    } = a;
+    (x == b.origin.x) & (y == b.origin.y) & (width == b.size.width) & (height == b.size.height)
+}
+
+#[inline(always)]
+fn content_masks_eq(a: ContentMask<ScaledPixels>, b: ContentMask<ScaledPixels>) -> bool {
+    let ContentMask { bounds } = a;
+    bounds_eq(bounds, b.bounds)
 }
 
 #[inline(always)]
 fn corners_eq(a: Corners<ScaledPixels>, b: Corners<ScaledPixels>) -> bool {
-    (a.top_left.0 == b.top_left.0)
-        & (a.top_right.0 == b.top_right.0)
-        & (a.bottom_right.0 == b.bottom_right.0)
-        & (a.bottom_left.0 == b.bottom_left.0)
+    let Corners {
+        top_left,
+        top_right,
+        bottom_right,
+        bottom_left,
+    } = a;
+    (top_left == b.top_left)
+        & (top_right == b.top_right)
+        & (bottom_right == b.bottom_right)
+        & (bottom_left == b.bottom_left)
 }
 
 #[inline(always)]
 fn edges_eq(a: Edges<ScaledPixels>, b: Edges<ScaledPixels>) -> bool {
-    (a.top.0 == b.top.0)
-        & (a.right.0 == b.right.0)
-        & (a.bottom.0 == b.bottom.0)
-        & (a.left.0 == b.left.0)
-}
-
-#[inline(always)]
-fn hsla_eq(a: Hsla, b: Hsla) -> bool {
-    let Hsla { h, s, l, a: alpha } = a;
-    (h == b.h) & (s == b.s) & (l == b.l) & (alpha == b.a)
-}
-
-#[inline(always)]
-fn transform_eq(a: TransformationMatrix, b: TransformationMatrix) -> bool {
-    let TransformationMatrix {
-        rotation_scale,
-        translation,
+    let Edges {
+        top,
+        right,
+        bottom,
+        left,
     } = a;
-    (rotation_scale[0][0] == b.rotation_scale[0][0])
-        & (rotation_scale[0][1] == b.rotation_scale[0][1])
-        & (rotation_scale[1][0] == b.rotation_scale[1][0])
-        & (rotation_scale[1][1] == b.rotation_scale[1][1])
-        & (translation[0] == b.translation[0])
-        & (translation[1] == b.translation[1])
+    (top == b.top) & (right == b.right) & (bottom == b.bottom) & (left == b.left)
 }
 
 #[inline(always)]
 fn atlas_tile_diff(a: AtlasTile, b: AtlasTile) -> u32 {
     let AtlasTile {
-        texture_id,
+        texture_id: AtlasTextureId { index, kind },
         tile_id,
         padding,
-        bounds,
+        bounds:
+            Bounds {
+                origin: Point { x, y },
+                size: Size { width, height },
+            },
     } = a;
-    (texture_id.index ^ b.texture_id.index)
-        | ((texture_id.kind as u32) ^ (b.texture_id.kind as u32))
+    (index ^ b.texture_id.index)
+        | ((kind as u32) ^ (b.texture_id.kind as u32))
         | (tile_id.0 ^ b.tile_id.0)
         | (padding ^ b.padding)
-        | ((bounds.origin.x.0 as u32) ^ (b.bounds.origin.x.0 as u32))
-        | ((bounds.origin.y.0 as u32) ^ (b.bounds.origin.y.0 as u32))
-        | ((bounds.size.width.0 as u32) ^ (b.bounds.size.width.0 as u32))
-        | ((bounds.size.height.0 as u32) ^ (b.bounds.size.height.0 as u32))
+        | ((x.0 as u32) ^ (b.bounds.origin.x.0 as u32))
+        | ((y.0 as u32) ^ (b.bounds.origin.y.0 as u32))
+        | ((width.0 as u32) ^ (b.bounds.size.width.0 as u32))
+        | ((height.0 as u32) ^ (b.bounds.size.height.0 as u32))
 }
 
 fn quads_eq(a: &[Quad], b: &[Quad]) -> bool {
@@ -341,9 +341,9 @@ fn quads_eq(a: &[Quad], b: &[Quad]) -> bool {
             | ((*corner_curve as u32) ^ (y.corner_curve as u32)))
             == 0)
             & bounds_eq(*bounds, y.bounds)
-            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
+            & content_masks_eq(*content_mask, y.content_mask)
             & background.branchless_eq(&y.background)
-            & hsla_eq(*border_color, y.border_color)
+            & (*border_color == y.border_color)
             & corners_eq(*corner_radii, y.corner_radii)
             & edges_eq(*border_widths, y.border_widths)
     })
@@ -362,9 +362,9 @@ fn monochrome_sprites_eq(a: &[MonochromeSprite], b: &[MonochromeSprite]) -> bool
         } = x;
         (((*order ^ y.order) | (animation.0 ^ y.animation.0) | atlas_tile_diff(*tile, y.tile)) == 0)
             & bounds_eq(*bounds, y.bounds)
-            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
-            & hsla_eq(*color, y.color)
-            & transform_eq(*transformation, y.transformation)
+            & content_masks_eq(*content_mask, y.content_mask)
+            & (*color == y.color)
+            & (*transformation == y.transformation)
     })
 }
 
@@ -381,9 +381,9 @@ fn subpixel_sprites_eq(a: &[SubpixelSprite], b: &[SubpixelSprite]) -> bool {
         } = x;
         (((*order ^ y.order) | (*pad ^ y.pad) | atlas_tile_diff(*tile, y.tile)) == 0)
             & bounds_eq(*bounds, y.bounds)
-            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
-            & hsla_eq(*color, y.color)
-            & transform_eq(*transformation, y.transformation)
+            & content_masks_eq(*content_mask, y.content_mask)
+            & (*color == y.color)
+            & (*transformation == y.transformation)
     })
 }
 
@@ -408,7 +408,7 @@ fn polychrome_sprites_eq(a: &[PolychromeSprite], b: &[PolychromeSprite]) -> bool
             == 0)
             & (*opacity == y.opacity)
             & bounds_eq(*bounds, y.bounds)
-            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
+            & content_masks_eq(*content_mask, y.content_mask)
             & corners_eq(*corner_radii, y.corner_radii)
     })
 }
@@ -433,11 +433,11 @@ fn shadows_eq(a: &[Shadow], b: &[Shadow]) -> bool {
             | ((*corner_curve as u32) ^ (y.corner_curve as u32))
             | (u32::from(*pad) ^ u32::from(y.pad)))
             == 0)
-            & (blur_radius.0 == y.blur_radius.0)
+            & (*blur_radius == y.blur_radius)
             & bounds_eq(*bounds, y.bounds)
             & corners_eq(*corner_radii, y.corner_radii)
-            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
-            & hsla_eq(*color, y.color)
+            & content_masks_eq(*content_mask, y.content_mask)
+            & (*color == y.color)
             & bounds_eq(*shape_bounds, y.shape_bounds)
             & corners_eq(*shape_corner_radii, y.shape_corner_radii)
     })
@@ -455,11 +455,11 @@ fn underlines_eq(a: &[Underline], b: &[Underline]) -> bool {
             wavy,
         } = x;
         (((*order ^ y.order) | (wavy.0 ^ y.wavy.0)) == 0)
-            & (wave_thickness.0 == y.wave_thickness.0)
+            & (*wave_thickness == y.wave_thickness)
             & bounds_eq(*bounds, y.bounds)
-            & bounds_eq(content_mask.bounds, y.content_mask.bounds)
-            & hsla_eq(*color, y.color)
-            & (thickness.0 == y.thickness.0)
+            & content_masks_eq(*content_mask, y.content_mask)
+            & (*color == y.color)
+            & (*thickness == y.thickness)
     })
 }
 
@@ -482,7 +482,7 @@ fn paths_eq(a: &[PaintedPath], b: &[PaintedPath]) -> bool {
             (((*order ^ y.order) | (even_odd.0 ^ y.paint.even_odd.0) | (*pad ^ y.paint.pad)) == 0)
                 & bounds_eq(*bounds, y.bounds)
                 & bounds_eq(*paint_bounds, y.paint.bounds)
-                & bounds_eq(content_mask.bounds, y.paint.content_mask.bounds)
+                & content_masks_eq(*content_mask, y.paint.content_mask)
                 & color.branchless_eq(&y.paint.color);
         header_eq && *tiles == y.tiles
     })
@@ -1148,7 +1148,7 @@ mod tests {
             bounds: neg_zero_bounds,
             content_mask: mask,
             background: crate::Background::from(crate::Hsla {
-                h: -0.0,
+                h: 0.0,
                 s: 0.5,
                 l: 0.5,
                 a: 1.0,
@@ -1173,7 +1173,7 @@ mod tests {
             bounds: neg_zero_bounds,
             content_mask: mask,
             color: crate::Hsla {
-                h: -0.0,
+                h: 0.0,
                 s: 0.0,
                 l: 0.0,
                 a: 1.0,
@@ -1212,18 +1212,40 @@ mod tests {
         assert!(pf.record(&neg_zero_scene));
         assert!(pf.matches(&pos_zero_scene));
 
-        // NaN in an IEEE-compared float field must never match, even against itself.
+        let mut neg_zero_color_scene = make_pos_zero();
+        neg_zero_color_scene.quads[0].background = crate::Background::from(crate::Hsla {
+            h: -0.0,
+            s: 0.5,
+            l: 0.5,
+            a: 1.0,
+        });
+        assert!(!pf.matches(&neg_zero_color_scene));
+
+        let mut neg_zero_sprite_scene = make_pos_zero();
+        neg_zero_sprite_scene.subpixel_sprites[0].color.h = -0.0;
+        assert!(!pf.matches(&neg_zero_sprite_scene));
+
         let mut nan_scene = make_pos_zero();
         nan_scene.quads[0].bounds.origin.x = ScaledPixels(f32::NAN);
         assert!(pf.record(&nan_scene));
-        assert!(!pf.matches(&nan_scene));
+        assert!(pf.matches(&nan_scene));
+
+        let mut other_nan_scene = make_pos_zero();
+        other_nan_scene.quads[0].bounds.origin.x = ScaledPixels(f32::from_bits(0x7fc0_0001));
+        assert!(!pf.matches(&other_nan_scene));
 
         let mut nan_sprite_scene = make_pos_zero();
         nan_sprite_scene.subpixel_sprites[0].color.a = f32::NAN;
         assert!(pf.record(&nan_sprite_scene));
-        assert!(!pf.matches(&nan_sprite_scene));
+        assert!(pf.matches(&nan_sprite_scene));
 
-        // +Inf == +Inf must match, while +Inf != -Inf must not.
+        let mut nan_transform_scene = make_pos_zero();
+        nan_transform_scene.subpixel_sprites[0]
+            .transformation
+            .translation[0] = f32::NAN;
+        assert!(pf.record(&nan_transform_scene));
+        assert!(pf.matches(&nan_transform_scene));
+
         let mut inf_scene = make_pos_zero();
         inf_scene.quads[0].corner_radii.top_left = ScaledPixels(f32::INFINITY);
         let mut neg_inf_scene = make_pos_zero();
@@ -1232,7 +1254,6 @@ mod tests {
         assert!(pf.matches(&inf_scene));
         assert!(!pf.matches(&neg_inf_scene));
 
-        // Background::gradient_angle uses canonical_float_bits, so NaN matches NaN.
         let mut grad_nan_scene = Scene::default();
         grad_nan_scene.quads.push(Quad {
             bounds: pos_zero_bounds,
@@ -1285,7 +1306,6 @@ mod tests {
             }],
         });
 
-        // 1. All-reused effects hit the pointer fast path and detect clip / order changes.
         let mut s1 = Scene::default();
         s1.insert_primitive(PaintCustom::backdrop_effect(glass.clone(), clip_a));
         s1.finish();
@@ -1309,7 +1329,6 @@ mod tests {
         assert!(!pf.matches(&s1_clip));
         assert!(!pf.matches(&s1_order));
 
-        // 2. Mixed scene: reused non-kept effect + rebuilt 2-step kept writer + rebuilt reader.
         let kept_tex = EffectTexture {
             size: [64, 64],
             format: EffectFormat::Rgba8Unorm,
@@ -1386,12 +1405,10 @@ mod tests {
 
         assert!(pf.record(&mixed_a));
         assert!(pf.matches(&mixed_same));
-        // Second call exercises cached `uses_kept` on the reused non-kept effect.
         assert!(pf.matches(&mixed_same));
         assert!(!pf.matches(&mixed_glass_clip));
         assert!(!pf.matches(&mixed_group_moved));
 
-        // 3. Large effect list capacity shrinks after recording small frames.
         let mut big = Scene::default();
         for _ in 0..300 {
             big.insert_primitive(PaintCustom::backdrop_effect(glass.clone(), clip_a));
