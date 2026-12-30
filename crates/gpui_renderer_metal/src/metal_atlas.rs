@@ -18,7 +18,10 @@ use shared_texture::shared_texture;
 use std::{
     cell::Cell,
     ptr::{self, NonNull},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// The largest 2D texture Metal supports on Macs and on Apple3 and later GPUs. Metal aborts
@@ -30,15 +33,62 @@ pub(crate) const MAX_TEXTURE_SIZE: Size<DevicePixels> = Size {
 
 const SMALL_IMAGE_SIDE: i32 = 64;
 
+#[derive(Default)]
+struct InFlightFrames {
+    frames: Mutex<Vec<u64>>,
+    oldest: AtomicU64,
+    latest: AtomicU64,
+}
+
+impl InFlightFrames {
+    #[inline]
+    fn oldest(&self) -> Option<u64> {
+        let id = self.oldest.load(Ordering::Acquire);
+        (id != 0).then_some(id)
+    }
+
+    #[inline]
+    fn latest(&self) -> Option<u64> {
+        let id = self.latest.load(Ordering::Acquire);
+        (id != 0).then_some(id)
+    }
+
+    fn push(&self, frame: u64) -> u64 {
+        let mut frames = self.frames.lock();
+        frames.push(frame);
+        let oldest = frames[0];
+        if frames.len() == 1 {
+            self.oldest.store(oldest, Ordering::Release);
+        }
+        self.latest.store(frame, Ordering::Release);
+        oldest
+    }
+
+    fn remove(&self, frame: u64) {
+        let mut frames = self.frames.lock();
+        if frames.first() == Some(&frame) {
+            frames.remove(0);
+        } else if frames.last() == Some(&frame) {
+            frames.pop();
+        } else {
+            frames.retain(|&id| id != frame);
+        }
+        self.oldest
+            .store(frames.first().copied().unwrap_or(0), Ordering::Release);
+        self.latest
+            .store(frames.last().copied().unwrap_or(0), Ordering::Release);
+    }
+}
+
 #[must_use]
 pub(crate) struct MetalAtlasFrameGuard {
-    in_flight_frames: Arc<Mutex<Vec<u64>>>,
+    in_flight_frames: Arc<InFlightFrames>,
     frame: u64,
 }
 
 impl Drop for MetalAtlasFrameGuard {
     fn drop(&mut self) {
-        self.in_flight_frames.lock().retain(|&id| id != self.frame);
+        self.in_flight_frames.remove(self.frame);
     }
 }
 
@@ -82,20 +132,32 @@ impl MetalAtlas {
         let backend = &mut self.state.borrow_mut().backend;
         backend.next_frame_id = backend.next_frame_id.saturating_add(1);
         let frame = backend.next_frame_id;
-        let oldest = {
-            let mut frames = backend.in_flight_frames.lock();
-            frames.push(frame);
-            frames[0]
-        };
+        let oldest = backend.in_flight_frames.push(frame);
         let guard = MetalAtlasFrameGuard {
             in_flight_frames: backend.in_flight_frames.clone(),
             frame,
         };
-        backend.reclaim_tiles(Some(oldest));
+        if backend.pending_deallocations.is_empty() {
+            backend.oldest_at_last_reclaim = Some(oldest);
+        } else {
+            backend.reclaim_tiles(Some(oldest));
+        }
         backend
             .spare_textures
             .trim_with(|spare| spare.is_read(Some(oldest)));
         guard
+    }
+
+    /// Reclaims tiles and spare textures from completed frames without pinning the current frame.
+    pub(crate) fn reclaim_completed(&self) {
+        let backend = &mut self.state.borrow_mut().backend;
+        let oldest = backend.in_flight_frames.oldest();
+        if !backend.pending_deallocations.is_empty() && backend.oldest_at_last_reclaim != oldest {
+            backend.reclaim_tiles(oldest);
+        }
+        backend
+            .spare_textures
+            .trim_with(|spare| spare.is_read(oldest));
     }
 
     /// Returns the GPU texture backing `id`, or `None` once every tile in it
@@ -169,7 +231,7 @@ struct MetalAtlasTextures {
     supports_shared_storage: bool,
     storage: AtlasTextureStorage<MetalAtlasTexture>,
     next_frame_id: u64,
-    in_flight_frames: Arc<Mutex<Vec<u64>>>,
+    in_flight_frames: Arc<InFlightFrames>,
     oldest_at_last_reclaim: Option<u64>,
     pending_deallocations: Vec<PendingTileDeallocation>,
     spare_textures: SpareAtlasPool<SpareTexture>,
@@ -228,14 +290,14 @@ impl AtlasBackend for MetalAtlasTextures {
     ) -> Result<AtlasTile> {
         let upload = AtlasUpload::new(kind, size, bytes)?;
         if !self.pending_deallocations.is_empty() {
-            let oldest = self.in_flight_frames.lock().first().copied();
-            self.reclaim_tiles(oldest);
+            let oldest = self.in_flight_frames.oldest();
+            if self.oldest_at_last_reclaim != oldest {
+                self.reclaim_tiles(oldest);
+            }
         }
-        let tile = self.allocate(size, kind, is_image)?;
-        let texture = self
-            .texture(tile.texture_id)
-            .context("looking up allocated atlas texture")?;
-        texture.upload(tile.bounds.origin, &upload)?;
+        let tile = self.allocate_with(size, kind, is_image, |texture, origin| {
+            texture.upload(origin, &upload)
+        })?;
         self.changed = true;
         Ok(tile)
     }
@@ -266,7 +328,7 @@ impl AtlasBackend for MetalAtlasTextures {
             return;
         }
 
-        let required_frame = self.in_flight_frames.lock().last().copied();
+        let required_frame = self.in_flight_frames.latest();
         if let Some(required_frame) = required_frame {
             self.pending_deallocations.push(PendingTileDeallocation {
                 required_frame,
@@ -309,7 +371,7 @@ impl MetalAtlasTextures {
                 texture.page.size(),
                 texture.byte_size,
                 SpareTexture {
-                    required_frame: self.in_flight_frames.lock().last().copied(),
+                    required_frame: self.in_flight_frames.latest(),
                     metal_texture: texture.metal_texture,
                     linear_backing: texture.linear_backing,
                 },
@@ -333,11 +395,22 @@ impl MetalAtlasTextures {
         }
     }
 
+    #[cfg(test)]
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
         is_image: bool,
+    ) -> Result<AtlasTile> {
+        self.allocate_with(size, texture_kind, is_image, |_, _| Ok(()))
+    }
+
+    fn allocate_with(
+        &mut self,
+        size: Size<DevicePixels>,
+        texture_kind: AtlasTextureKind,
+        is_image: bool,
+        on_allocated: impl FnOnce(&MetalAtlasTexture, Point<DevicePixels>) -> Result<()>,
     ) -> Result<AtlasTile> {
         ensure!(
             is_valid_atlas_tile_size(size, MAX_TEXTURE_SIZE),
@@ -348,13 +421,15 @@ impl MetalAtlasTextures {
         if !dedicated {
             let textures = &mut self.storage[texture_kind];
 
-            if let Some(tile) = textures
+            for texture in textures
                 .iter_mut()
                 .rev()
                 .filter(|texture| texture.page.can_pack(is_image))
-                .find_map(|texture| texture.page.allocate(size))
             {
-                return Ok(tile);
+                if let Some(tile) = texture.page.allocate(size) {
+                    on_allocated(texture, tile.bounds.origin)?;
+                    return Ok(tile);
+                }
             }
 
             // An odd column count would normally start a full page, even for a single emoji.
@@ -372,12 +447,22 @@ impl MetalAtlasTextures {
                     None,
                 )?;
                 texture.page.dedicated = false;
-                return texture.page.allocate(size).context("allocating atlas tile");
+                let tile = texture
+                    .page
+                    .allocate(size)
+                    .context("allocating atlas tile")?;
+                on_allocated(texture, tile.bounds.origin)?;
+                return Ok(tile);
             }
         }
 
         let texture = self.push_texture(size, texture_kind, dedicated, is_image, None)?;
-        texture.page.allocate(size).context("allocating atlas tile")
+        let tile = texture
+            .page
+            .allocate(size)
+            .context("allocating atlas tile")?;
+        on_allocated(texture, tile.bounds.origin)?;
+        Ok(tile)
     }
 
     fn push_texture(
@@ -460,7 +545,7 @@ impl MetalAtlasTextures {
             let linear = if self.supports_shared_storage {
                 let spare = if is_large_atlas_image(kind, is_image, min_size) {
                     self.spare_textures.record_large_image(size);
-                    let oldest = self.in_flight_frames.lock().first().copied();
+                    let oldest = self.in_flight_frames.oldest();
                     self.spare_textures
                         .take_where(size, |spare| !spare.is_read(oldest))
                         .map(|spare| (spare.metal_texture, spare.linear_backing))
@@ -2069,6 +2154,58 @@ mod tests {
                 .is_none()
         );
         Ok(())
+    }
+
+    #[test]
+    fn in_flight_frames_atomic_bounds_track_out_of_order_completion() {
+        let frames = InFlightFrames::default();
+        assert_eq!(frames.oldest(), None);
+        assert_eq!(frames.latest(), None);
+
+        assert_eq!(frames.push(1), 1);
+        assert_eq!(frames.oldest(), Some(1));
+        assert_eq!(frames.latest(), Some(1));
+
+        assert_eq!(frames.push(2), 1);
+        assert_eq!(frames.push(3), 1);
+        assert_eq!(frames.push(4), 1);
+        assert_eq!(frames.oldest(), Some(1));
+        assert_eq!(frames.latest(), Some(4));
+
+        // Out-of-order completion of the newest frame updates `latest` without advancing `oldest`.
+        frames.remove(4);
+        assert_eq!(frames.oldest(), Some(1));
+        assert_eq!(frames.latest(), Some(3));
+
+        // Middle completion keeps both bounds intact.
+        frames.remove(2);
+        assert_eq!(frames.oldest(), Some(1));
+        assert_eq!(frames.latest(), Some(3));
+
+        // FIFO completion of the oldest frame advances `oldest`.
+        frames.remove(1);
+        assert_eq!(frames.oldest(), Some(3));
+        assert_eq!(frames.latest(), Some(3));
+
+        frames.remove(3);
+        assert_eq!(frames.oldest(), None);
+        assert_eq!(frames.latest(), None);
+
+        // `reclaim_completed` reclaims deferred deallocations once all frame guards drop.
+        let atlas = create_atlas();
+        let small = size(DevicePixels(16), DevicePixels(16));
+        let k1 = make_image_key(701, 0);
+        let k2 = make_image_key(702, 0);
+        insert_tile(&atlas, k1.clone(), small);
+        insert_tile(&atlas, k2, small);
+        let guard = atlas.begin_frame();
+        atlas.remove(&k1);
+        assert_eq!(atlas.state.borrow().backend.pending_deallocations.len(), 1);
+        atlas.reclaim_completed();
+        assert_eq!(atlas.state.borrow().backend.pending_deallocations.len(), 1);
+        drop(guard);
+        atlas.reclaim_completed();
+        assert_eq!(atlas.state.borrow().backend.pending_deallocations.len(), 0);
     }
 
     fn create_atlas() -> MetalAtlas {
