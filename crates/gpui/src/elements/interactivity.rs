@@ -13965,6 +13965,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn wheel_uses_container_line_height_with_plain_children(cx: &mut TestAppContext) {
+        struct Rows(ScrollHandle);
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("rows")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .line_height(px(37.))
+                    .child(div().size(px(400.)))
+            }
+        }
+
+        let handle = ScrollHandle::new();
+        let (_, mut cx) = cx.add_window_view(|_, _| Rows(handle.clone()));
+        cx.simulate_event(ScrollEvent {
+            position: point(px(25.), px(25.)),
+            delta: ScrollDelta::Lines(point(0., -1.)),
+            ..Default::default()
+        });
+        cx.run_frame();
+        assert_eq!(handle.offset().y, px(-37.));
+    }
+
+    #[gpui::test]
     fn scroll_routes_input_to_enabled_axes(cx: &mut TestAppContext) {
         let mut check = |build, cases: &[(ScrollDelta, Point<f32>)]| {
             let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport { build });

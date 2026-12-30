@@ -710,8 +710,10 @@ impl Element for Div {
             return;
         }
 
-        let needs_text_style =
-            has_children && (!request_layout.children_inline_visual || inspector_id.is_some());
+        let needs_text_style = has_children
+            && (!request_layout.children_inline_visual
+                || inspector_id.is_some()
+                || interactivity.scroll_offset().is_some());
         let children_prepaint_skipped = request_layout.children_prepaint_skipped;
         let image_cache = self
             .hooks
