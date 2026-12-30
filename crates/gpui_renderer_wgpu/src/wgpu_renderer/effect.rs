@@ -2076,31 +2076,139 @@ mod tests {
         scene
     }
 
-    #[test]
+    #[gpui::test]
     #[cfg(not(feature = "bench-support"))]
-    fn initial_gpu_timing_waits_for_an_effect_and_only_samples_once() -> anyhow::Result<()> {
-        let mut renderer = WgpuHeadlessRenderer::new()?;
-        let enabled = renderer
-            .core
-            .resources
-            .device
-            .features()
-            .contains(wgpu::Features::TIMESTAMP_QUERY);
-        let clock = &renderer.core.initial_effect_frame;
-        assert!(clock.request().is_none());
+    fn an_effect_frame_is_timed_once(cx: &mut gpui::TestAppContext) {
+        times_one_effect_frame(WgpuHeadlessRenderer::new().unwrap(), cx);
+    }
+
+    #[gpui::test]
+    #[cfg(not(feature = "bench-support"))]
+    fn an_effect_frame_is_timed_once_without_timestamps(cx: &mut gpui::TestAppContext) {
+        times_one_effect_frame(renderer_without_timestamps().unwrap(), cx);
+    }
+
+    #[cfg(not(feature = "bench-support"))]
+    fn times_one_effect_frame(mut renderer: WgpuHeadlessRenderer, cx: &gpui::TestAppContext) {
         let mut plain = Scene::default();
         plain.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
         plain.finish();
-        renderer.render_scene_to_image(&plain, size())?;
-        assert!(renderer.core.initial_effect_frame.request().is_none());
-        let image = renderer.render_scene_to_image(&scene(gpui::red(), 64.), size())?;
-        assert_eq!(pixel(&image, 16, 32), CYAN);
-        renderer.render_scene_to_image(&plain, size())?;
-        let time = renderer.core.initial_effect_frame.request();
-        assert_eq!(time.is_some(), enabled);
-        renderer.render_scene_to_image(&scene(gpui::blue(), 64.), size())?;
-        assert_eq!(renderer.core.initial_effect_frame.request(), time);
-        Ok(())
+        let mut draw = |scene: &Scene| {
+            let image = renderer.render_scene_to_image(scene, size()).unwrap();
+            cx.run_until_parked();
+            let timing = &renderer.core.initial_effect_frame;
+            (
+                pixel(&image, 16, 32),
+                timing.request(cx.background_executor()),
+            )
+        };
+
+        assert_eq!(draw(&plain).1, None);
+        assert_eq!(draw(&plain).1, None);
+        assert_eq!(draw(&scene(gpui::red(), 64.)).0, CYAN);
+        let (_, time) = draw(&plain);
+        assert!(time.is_some());
+        cx.advance_clock(std::time::Duration::from_millis(5));
+        assert_eq!(draw(&scene(gpui::blue(), 64.)).1, time);
+    }
+
+    #[cfg(not(feature = "bench-support"))]
+    fn renderer_without_timestamps() -> anyhow::Result<WgpuHeadlessRenderer> {
+        let (mut context, format) = crate::WgpuContext::create_headless()?;
+        let features = context.device.features() - wgpu::Features::TIMESTAMP_QUERY;
+        let (device, queue) =
+            gpui::block_on(context.adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: features,
+                required_limits: context.device.limits(),
+                ..Default::default()
+            }))?;
+        device.on_uncaptured_error(Arc::new({
+            let errors = Arc::clone(context.errors());
+            move |error| errors.record(error.to_string())
+        }));
+        context.device = Arc::new(device);
+        context.queue = Arc::new(queue);
+        Ok(WgpuHeadlessRenderer::with_context(context, format))
+    }
+
+    #[gpui::test]
+    #[cfg(not(feature = "bench-support"))]
+    fn a_failed_submission_is_not_timed(cx: &mut gpui::TestAppContext) {
+        let mut renderer = renderer_without_timestamps().unwrap();
+        let effects = scene(gpui::red(), 64.);
+        renderer.render_scene_to_image(&effects, size()).unwrap();
+        let timing = &renderer.core.initial_effect_frame;
+        assert_eq!(timing.request(cx.background_executor()), None);
+
+        renderer.render_target.as_ref().unwrap().texture.destroy();
+        assert!(renderer.render_scene_to_image(&effects, size()).is_err());
+        assert!(renderer.core.initial_effect_frame.watch.is_none());
+
+        renderer.render_scene_to_image(&effects, size()).unwrap();
+        cx.run_until_parked();
+        let timing = &renderer.core.initial_effect_frame;
+        assert!(timing.request(cx.background_executor()).is_some());
+    }
+
+    #[gpui::test]
+    #[cfg(not(feature = "bench-support"))]
+    fn dropping_the_renderer_cancels_its_timing(cx: &mut gpui::TestAppContext) {
+        let mut renderer = renderer_without_timestamps().unwrap();
+        renderer
+            .core
+            .initial_effect_frame
+            .request(cx.background_executor());
+        let effects = scene(gpui::red(), 64.);
+        renderer.render_scene_to_image(&effects, size()).unwrap();
+        let result = renderer.core.initial_effect_frame.result.clone().unwrap();
+        // Other windows keep the device.
+        let _device = renderer.core.resources.device.clone();
+        drop(renderer);
+        cx.run_until_parked();
+        assert_eq!(result.get(), None);
+        assert_eq!(Arc::strong_count(&result), 1);
+    }
+
+    #[gpui::test]
+    fn a_submission_is_timed_from_the_end_of_earlier_work(cx: &mut gpui::TestAppContext) {
+        let answer = |task: gpui::Task<_>| task.is_ready().then(|| gpui::block_on(task));
+        let tick = std::time::Duration::from_micros(500);
+        let start = |earlier: bool| {
+            let earlier = Arc::new(AtomicBool::new(earlier));
+            let done = Arc::new(AtomicBool::new(false));
+            let executor = cx.executor();
+            let task = executor.spawn(time_submission(
+                executor.clone(),
+                {
+                    let executor = executor.clone();
+                    move || executor.now()
+                },
+                executor.now(),
+                earlier.clone(),
+                done.clone(),
+                || true,
+            ));
+            cx.run_until_parked();
+            (earlier, done, task)
+        };
+
+        let (_, done, task) = start(true);
+        cx.advance_clock(tick * 2);
+        done.store(true, Ordering::Release);
+        cx.advance_clock(tick);
+        assert_eq!(answer(task), Some(Some(tick * 3)));
+
+        // Both ended between two polls, so the time starts at the first of these.
+        let (earlier, done, task) = start(false);
+        cx.advance_clock(tick * 2);
+        earlier.store(true, Ordering::Release);
+        done.store(true, Ordering::Release);
+        cx.advance_clock(tick);
+        assert_eq!(answer(task), Some(Some(tick)));
+
+        let (_, _done, task) = start(true);
+        cx.advance_clock(tick * 2000);
+        assert_eq!(answer(task), Some(None));
     }
 
     #[test]

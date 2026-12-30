@@ -11464,7 +11464,7 @@ impl Window {
         self.platform_window.gpu_specs()
     }
 
-    #[doc = "Requests a single GPU timing sample on the next frame with backdrop effects. A completed sample stays available for the life of the renderer."]
+    #[doc = "Requests a single GPU timing sample on the next frame with backdrop effects. On a GPU without timestamp queries it can be an estimate that is rather too long than too short. A completed sample stays available for the life of the renderer."]
     pub fn initial_effect_frame_time(&self) -> Option<std::time::Duration> {
         self.platform_window.initial_effect_frame_time()
     }
