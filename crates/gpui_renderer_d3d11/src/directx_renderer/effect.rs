@@ -74,7 +74,6 @@ pub(super) struct Effects {
     has_broken_shader: bool,
     /// The last frame lacks effects whose shaders weren't ready.
     incomplete: bool,
-    has_generated_shaders: bool,
     on_ready: Option<Arc<dyn Fn() + Send + Sync>>,
     reported: Vec<String>,
     shaders: Arc<SharedShaders>,
@@ -121,12 +120,19 @@ struct FixedState {
     zero_constants: Option<ID3D11Buffer>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetBinding {
+    Unknown,
+    Unbound,
+    View(usize),
+}
+
 /// Deduplicates pipeline state across consecutive steps and effects within a `Customs` batch.
 pub(super) struct EffectPassState {
     draw_initialized: bool,
     blend: Option<EffectBlend>,
     viewport: Option<[u32; 2]>,
-    rtv_ptr: usize,
+    target: TargetBinding,
     vs_ptr: usize,
     ps_ptr: usize,
     cs_ptr: usize,
@@ -145,7 +151,7 @@ impl EffectPassState {
             draw_initialized: false,
             blend: None,
             viewport: None,
-            rtv_ptr: 0,
+            target: TargetBinding::Unknown,
             vs_ptr: 0,
             ps_ptr: 0,
             cs_ptr: 0,
@@ -306,6 +312,7 @@ impl FrameUniformTable {
             .buffer
             .as_ref()
             .context("frame effect uniform table buffer missing")?;
+        self.uploaded.clear();
         let mut dest = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `buffer` is a live dynamic constant buffer on `context`.
         unsafe {
@@ -501,7 +508,6 @@ impl Effects {
             ready: None,
             has_broken_shader: false,
             incomplete: false,
-            has_generated_shaders: false,
             on_ready: None,
             reported: Vec::new(),
             shaders,
@@ -530,7 +536,6 @@ impl Effects {
         self.local_shaders.clear();
         self.local_shaders.shrink_to_fit();
         self.local_generated = EffectPrograms::default();
-        self.has_generated_shaders = false;
         self.fixed = None;
         self.release_transient();
     }
@@ -893,7 +898,7 @@ impl Effects {
     /// Forgets the generated shaders that are gone.
     fn release_programs(&mut self) {
         COMPILER.release_programs();
-        if !self.has_generated_shaders {
+        if !self.shaders.has_generated_shaders.load(Ordering::Acquire) {
             return;
         }
         self.local_generated.release(|source| {
@@ -1025,8 +1030,10 @@ impl Effects {
             };
         }
         if matches!(source, EffectSource::Program(_)) {
-            self.has_generated_shaders = true;
             self.local_generated.watch(source);
+            self.shaders
+                .has_generated_shaders
+                .store(true, Ordering::Release);
         }
         let known = self.shaders.effects().programs.get(&program).cloned();
         if let Some(shaders) = known {
@@ -1126,8 +1133,8 @@ impl Effects {
         }
         if self.pool.end_run() {
             let frame_rtv_ptr = frame.view.as_ref().map_or(0, |view| view.as_raw() as usize);
-            if pass.rtv_ptr != frame_rtv_ptr {
-                pass.rtv_ptr = 0;
+            if pass.target != TargetBinding::View(frame_rtv_ptr) {
+                pass.target = TargetBinding::Unknown;
             }
         }
     }
@@ -1247,8 +1254,8 @@ impl Effects {
         let result = self
             .pool
             .allocate_slots(descriptions, steps, || evicted = true, create);
-        if evicted && pass.rtv_ptr != frame_rtv_ptr {
-            pass.rtv_ptr = 0;
+        if evicted && pass.target != TargetBinding::View(frame_rtv_ptr) {
+            pass.target = TargetBinding::Unknown;
         }
         result
     }
@@ -1457,9 +1464,9 @@ impl Effects {
         // SAFETY: everything belongs to this device, and the slices outlive the calls. Any active
         // render target and draw SRVs are unbound before attaching compute UAVs/SRVs.
         unsafe {
-            if pass.rtv_ptr != 0 {
+            if pass.target != TargetBinding::Unbound {
                 context.OMSetRenderTargets(None, None);
-                pass.rtv_ptr = 0;
+                pass.target = TargetBinding::Unbound;
             }
             let cs_ptr = shader.as_raw() as usize;
             if pass.cs_ptr != cs_ptr {
@@ -1792,7 +1799,7 @@ impl Effects {
             EffectBlend::SourceOver => &fixed.source_over,
         };
         let target_ptr = target.as_ref().map_or(0, |view| view.as_raw() as usize);
-        if pass.rtv_ptr != target_ptr && !is_frame_target {
+        if pass.target != TargetBinding::View(target_ptr) && !is_frame_target {
             let unbound_vs = pass.unbind_draw_srvs(context);
             #[cfg(test)]
             if unbound_vs {
@@ -1804,10 +1811,10 @@ impl Effects {
 
         // SAFETY: everything belongs to this device, and the slices outlive the calls.
         unsafe {
-            if pass.rtv_ptr != target_ptr {
+            if pass.target != TargetBinding::View(target_ptr) {
                 // Without a depth buffer the depth test passes everywhere.
                 context.OMSetRenderTargets(Some(slice::from_ref(target)), None);
-                pass.rtv_ptr = target_ptr;
+                pass.target = TargetBinding::View(target_ptr);
             }
             if !pass.draw_initialized {
                 context.OMSetDepthStencilState(None, 0);
@@ -2029,6 +2036,7 @@ impl Effects {
             .as_ref()
             .context("effect buffer missing")?;
         if let Err(error) = update_padded_f32_buffer(context, buffer, bytes, values) {
+            self.return_buffers();
             self.buffers.swap_remove(index);
             return Err(error);
         }
@@ -3031,6 +3039,28 @@ mod tests {
     }
 
     #[test]
+    fn compute_reads_a_kept_target_after_pool_eviction() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        renderer.effects.pool.bytes_limit = 64 * 64 * 4;
+        let small = test_effects::channel_rotation([0., 0., 32., 32.], [32, 32]);
+        render(&mut renderer, &scene([small]))?;
+        render(&mut renderer, &scene([]))?;
+        assert_eq!(renderer.effects.pool.bytes(), 32 * 32 * 4);
+
+        let kept = test_effects::kept_image(SIZE);
+        let keep = test_effects::keep(kept.clone());
+        let mut rotate = test_effects::channel_rotation([0., 0., 64., 64.], SIZE);
+        let EffectStep::Compute { bindings, .. } = &mut rotate.steps[0] else {
+            unreachable!()
+        };
+        bindings[0] = EffectBinding::Image(kept);
+        let image = render(&mut renderer, &scene([keep, rotate]))?;
+        assert_eq!(renderer.effects.pool.bytes(), 64 * 64 * 4);
+        assert_eq!(pixel(&image, 32, 32), [0, 255, 255, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn a_damaged_corner_redraws_everything_that_the_effect_draws() -> Result<()> {
         let mut renderer = test_renderer(64, 64)?;
         let scene = |corner| {
@@ -3652,6 +3682,12 @@ mod tests {
         let recovered = recovered?;
         assert_ne!(recovered, created);
         assert_eq!(recovered, other?);
+        let mut remaining = D3D11Renderer::new_offscreen(&replacement, font_params)?;
+        drop(renderers);
+        assert!(!remaining.effects.shaders.effects().programs.is_empty());
+        drop(source);
+        render(&mut remaining, &scene([]))?;
+        assert!(remaining.effects.shaders.effects().programs.is_empty());
         Ok(())
     }
 

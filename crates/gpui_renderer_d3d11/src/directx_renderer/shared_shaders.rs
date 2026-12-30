@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
 use anyhow::Result;
@@ -20,6 +20,7 @@ use super::{
 pub(crate) struct SharedShaders {
     scene: Mutex<HashMap<ShaderModule, (ID3D11VertexShader, ID3D11PixelShader)>>,
     effects: Mutex<EffectShaders>,
+    pub(super) has_generated_shaders: AtomicBool,
 }
 
 impl SharedShaders {
