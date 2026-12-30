@@ -2152,6 +2152,27 @@ mod tests {
 
     #[gpui::test]
     #[cfg(not(feature = "bench-support"))]
+    fn a_submission_rejected_inside_an_error_scope_is_not_timed(cx: &mut gpui::TestAppContext) {
+        let mut renderer = renderer_without_timestamps().unwrap();
+        let effects = scene(gpui::red(), 64.);
+        renderer.render_scene_to_image(&effects, size()).unwrap();
+        renderer
+            .core
+            .initial_effect_frame
+            .request(cx.background_executor());
+
+        renderer.render_target.as_ref().unwrap().texture.destroy();
+        let device = renderer.core.resources.device.clone();
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer
+            .render_scene_damaged(&effects, size(), None)
+            .unwrap();
+        assert!(gpui::block_on(validation.pop()).is_some());
+        assert!(renderer.core.initial_effect_frame.watch.is_none());
+    }
+
+    #[gpui::test]
+    #[cfg(not(feature = "bench-support"))]
     fn dropping_the_renderer_cancels_its_timing(cx: &mut gpui::TestAppContext) {
         let mut renderer = renderer_without_timestamps().unwrap();
         renderer

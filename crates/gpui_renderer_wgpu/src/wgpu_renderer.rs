@@ -3134,6 +3134,7 @@ impl WgpuRendererCore {
             .submit(std::iter::once(encoder.finish()));
         #[cfg(not(target_family = "wasm"))]
         if let Some((earlier, errors)) = timed
+            && submission.is_some()
             && self.device_errors.current_generation() == errors
         {
             self.initial_effect_frame
