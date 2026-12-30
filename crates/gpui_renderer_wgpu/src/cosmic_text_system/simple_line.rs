@@ -624,7 +624,7 @@ impl CosmicTextSystemState {
             );
         }
 
-        let mut runs = Vec::with_capacity(1 + emoji.len() * 2);
+        let mut runs = Vec::with_capacity(if emoji.is_empty() { 1 } else { 3 });
         let mut line_width = 0.0;
         let mut x = 0.0;
         let mut font_of_run = None;
@@ -1744,6 +1744,23 @@ pub(super) mod tests {
             14.0,
             &[(&semibold, 4), (&plex, 9)]
         ));
+    }
+
+    #[test]
+    fn adjacent_emoji_share_run_storage() {
+        let system = text_system(&[PLEX, EMOJI]);
+        let font_id = system.font_id(&font("IBM Plex Sans")).unwrap();
+        for count in [1, 128] {
+            let text = "😀".repeat(count);
+            let run = FontRun {
+                font_id,
+                len: text.len(),
+            };
+            let layout = system.layout_line(&text, px(14.0), &[run]);
+            assert_eq!(layout.runs.len(), 1);
+            assert_eq!(layout.runs[0].glyphs.len(), count);
+            assert!(layout.runs.capacity() <= 4, "{}", layout.runs.capacity());
+        }
     }
 
     #[test]
