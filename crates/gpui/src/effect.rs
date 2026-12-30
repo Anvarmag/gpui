@@ -16,8 +16,12 @@ use std::{
 };
 
 use crate::{Bounds, ContentMask, ScaledPixels, Scene, SharedString};
-use gpui_util::collections::{FxHashMap, FxHasher};
+use gpui_util::collections::FxHashMap;
+#[cfg(target_pointer_width = "64")]
+use gpui_util::collections::FxHasher as EffectHasher;
 use smallvec::{SmallVec, smallvec};
+#[cfg(not(target_pointer_width = "64"))]
+use std::hash::DefaultHasher as EffectHasher;
 
 /// A GPU program that reads the pixels already drawn below it and draws over them, such as frosted or refracting glass.
 ///
@@ -526,13 +530,6 @@ enum KeptState {
     Uncanonicalizable,
 }
 
-/// Assigns stable per-frame identities to [`EffectContents::Kept`] scratch images whose first use
-/// in the scene is a full-texture [`EffectBlend::Replace`] write covering all later uses.
-///
-/// Callers that recycle kept images through a pool can hand a different `Rc<EffectImage>` address
-/// to the same unchanged group from one frame to the next. Canonicalizing those intra-frame
-/// scratch identities lets [`crate::PaintedFrame`] and [`crate::FrameDamage`] recognize unchanged
-/// groups without risking stale reads from cross-frame or partially redrawn kept images.
 #[derive(Default)]
 pub(crate) struct CanonicalKeptImages {
     ids: FxHashMap<usize, u64>,
@@ -554,6 +551,7 @@ impl CanonicalKeptImages {
         for placed in scene.customs.iter().filter_map(crate::PaintCustom::effect) {
             let bounds = placed.effect.bounds;
             let clip = placed.clip.bounds;
+            let mut writer_key = None;
             for step in &placed.effect.steps {
                 for binding in step.resources() {
                     let EffectBinding::Image(image) = binding else {
@@ -599,10 +597,12 @@ impl CanonicalKeptImages {
                     match self.states.get_mut(&ptr) {
                         None => {
                             if full_replace {
-                                let writer_key = placed.steps_key_with(
-                                    placed.effect.steps.len(),
-                                    KeptHashMode::IgnoreKeptPointer,
-                                );
+                                let writer_key = *writer_key.get_or_insert_with(|| {
+                                    placed.steps_key_with(
+                                        placed.effect.steps.len(),
+                                        KeptHashMode::IgnoreKeptPointer,
+                                    )
+                                });
                                 self.order.push(ptr);
                                 self.states.insert(
                                     ptr,
@@ -637,7 +637,7 @@ impl CanonicalKeptImages {
                     .seen_counts
                     .entry((writer.texture, writer.writer_key))
                     .or_insert(0);
-                let mut hasher = FxHasher::default();
+                let mut hasher = EffectHasher::default();
                 (writer.texture, writer.writer_key, *occurrence).hash(&mut hasher);
                 *occurrence += 1;
                 self.ids.insert(ptr, hasher.finish());
@@ -680,8 +680,6 @@ enum KeptHashMode<'a> {
 }
 
 impl PlacedEffect {
-    /// Identifies everything that decides what the effect draws, except the pixels below it,
-    /// using canonical IDs for intra-frame [`EffectContents::Kept`] scratch images.
     pub(crate) fn content_key_with(&self, kept: &CanonicalKeptImages) -> u64 {
         self.steps_key_with(self.effect.steps.len(), KeptHashMode::Canonical(kept))
     }
@@ -697,7 +695,7 @@ impl PlacedEffect {
             textures,
             steps,
         } = &**effect;
-        let mut hasher = FxHasher::default();
+        let mut hasher = EffectHasher::default();
         (bounds, textures, count).hash(&mut hasher);
         if count == steps.len() {
             clip.hash(&mut hasher);
@@ -802,14 +800,8 @@ impl EffectBinding {
             },
             Self::Uniform(values) | Self::Storage(values) => {
                 values.len().hash(hasher);
-                let mut chunks = values.chunks_exact(2);
-                for chunk in &mut chunks {
-                    let word =
-                        u64::from(chunk[0].to_bits()) | (u64::from(chunk[1].to_bits()) << 32);
-                    hasher.write_u64(word);
-                }
-                if let [last] = chunks.remainder() {
-                    hasher.write_u32(last.to_bits());
+                for value in values.iter() {
+                    value.to_bits().hash(hasher);
                 }
             }
         }

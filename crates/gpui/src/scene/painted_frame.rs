@@ -432,7 +432,7 @@ mod tests {
         assert!(painted.record(&with_effect(|_| {})));
         assert!(painted.matches(&with_effect(|_| {})));
 
-        let changes: [(&str, fn(&mut BackdropEffect)); 8] = [
+        let changes: [(&str, fn(&mut BackdropEffect)); 9] = [
             ("texture", |effect| effect.textures[0].size[0] += 1),
             ("steps", |effect| {
                 effect.steps.pop();
@@ -457,6 +457,17 @@ mod tests {
                         }
                     }
                 }
+            }),
+            ("flipped uniform coordinates", |effect| {
+                let EffectStep::Draw { bindings, .. } = &mut effect.steps[1] else {
+                    panic!("expected a draw");
+                };
+                let EffectBinding::Uniform(values) = &mut bindings[0] else {
+                    panic!("expected area parameters");
+                };
+                let values = Rc::make_mut(values);
+                values[1] = -values[1];
+                values[3] = -values[3];
             }),
             ("shader", |effect| {
                 if let EffectStep::Draw { shader, .. } = &mut effect.steps[1] {
@@ -582,20 +593,15 @@ mod tests {
         let img2 = make_kept([64, 64]);
         let mut painted = PaintedFrame::default();
         assert!(painted.record(&group_scene(&img1, &img2, false)));
-        // Swapping recycled Rc<EffectImage> allocations across unchanged groups still matches.
         assert!(painted.matches(&group_scene(&img2, &img1, false)));
         assert!(painted.matches(&group_scene(
             &make_kept([64, 64]),
             &make_kept([64, 64]),
             false
         )));
-        // Different texture size does not match.
         assert!(!painted.matches(&group_scene(&make_kept([128, 64]), &img2, false)));
-        // Swapping which kept image each reader binds does not match.
         assert!(!painted.matches(&group_scene(&img1, &img2, true)));
 
-        // Uncanonicalizable kept images (read-before-write, blended first write, partial first
-        // write, or reader extending outside writer bounds) stay keyed by pointer identity.
         let unsafe_cases: [(&str, Box<dyn Fn(&Rc<EffectImage>) -> Scene>); 4] = [
             (
                 "read_before_write",

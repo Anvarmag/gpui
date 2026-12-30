@@ -691,7 +691,6 @@ impl FrameDamage {
             }
         }
 
-        // Only filter effects and the earlier effects they transitively depend on need input hashes.
         for i in (0..nodes.len()).rev() {
             if nodes[i].needed {
                 continue;
@@ -3415,7 +3414,6 @@ mod tests {
             ));
         };
 
-        // 12 groups (24 kept-image custom effects, exceeding the old 16-custom cap) + 2 filters.
         let target = FrameTarget {
             width: 300,
             height: 200,
@@ -3431,7 +3429,6 @@ mod tests {
                     },
                     ..Default::default()
                 });
-                // Quad below filter 1 (x=200..264, y=0..64) only.
                 scene.insert_primitive(Quad {
                     bounds: rect(200. + bg_shift, 10., 20., 20.),
                     content_mask: ContentMask {
@@ -3445,7 +3442,6 @@ mod tests {
                     let alpha = if i == 0 { group0_alpha } else { 1.0 };
                     push_group(&mut scene, rect(x, y, 30., 30.), img, alpha);
                 }
-                // Filter 0 covers group 0 at (0..64, 0..64); filter 1 is disjoint at (200..264, 0..64).
                 for x in [0., 200.] {
                     let filter = test_effects::channel_rotation([x, 0., 64., 64.], [300, 200]);
                     scene.insert_primitive(PaintCustom::backdrop_effect(
@@ -3494,8 +3490,6 @@ mod tests {
         let (_, hits_first) = run_frame(&first);
         assert_eq!(hits_first, vec![false, false]);
 
-        // Frame 2: identical visuals, reversed recycled Rc<EffectImage> handles -> empty damage
-        // and BOTH filters hit the cache despite 26 total customs.
         let second = build_scene(&images_swapped, 1.0, 0.0);
         let (dmg_second, hits_second) = run_frame(&second);
         assert!(
@@ -3504,22 +3498,18 @@ mod tests {
         );
         assert_eq!(hits_second, vec![true, true]);
 
-        // Frame 3: only group 0 (under filter 0) changes -> localized damage around group 0,
-        // filter 0 misses, filter 1 stays cached!
         let third = build_scene(&images_a, 0.5, 0.0);
         let (dmg_third, hits_third) = run_frame(&third);
         assert!(!dmg_third.bounds.is_empty());
         assert!(dmg_third.bounds.right < 100 && dmg_third.bounds.bottom < 100);
         assert_eq!(hits_third, vec![false, true]);
 
-        // Frame 4: only the quad under filter 1 moves -> filter 0 hits, filter 1 misses!
         let fourth = build_scene(&images_swapped, 0.5, 8.0);
         let (dmg_fourth, hits_fourth) = run_frame(&fourth);
         assert!(!dmg_fourth.bounds.is_empty());
         assert!(dmg_fourth.bounds.left >= 190);
         assert_eq!(hits_fourth, vec![true, false]);
 
-        // Scenes with > MAX_FILTERS_TO_SCAN actual filter effects skip filter caching.
         let mut too_many_filters = Scene::default();
         for i in 0..=MAX_FILTERS_TO_SCAN {
             let x = (i as f32) * 8.;

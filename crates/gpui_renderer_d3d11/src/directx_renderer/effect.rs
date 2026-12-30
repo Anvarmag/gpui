@@ -3577,7 +3577,6 @@ mod tests {
                 background: gpui::red().into(),
                 ..Default::default()
             });
-            // 10 groups = 20 kept-image customs (> old 16-custom cap), each copying a tile.
             for (i, img) in images.iter().enumerate() {
                 let x = (i % 5) as f32 * 8.;
                 let y = (i / 5) as f32 * 8.;
@@ -3618,7 +3617,6 @@ mod tests {
                     gclip,
                 ));
             }
-            // Backdrop filter on the lower half (y=32..64).
             let mut filter = test_effects::channel_rotation([0., 32., 64., 32.], [64, 64]);
             filter.bounds = bounds(0., 32., 64., 32.);
             s.insert_primitive(PaintCustom::backdrop_effect(
@@ -3627,7 +3625,6 @@ mod tests {
                     bounds: bounds(0., 32., 64., 32.),
                 },
             ));
-            // Small blinking caret drawn ABOVE the filter.
             if caret {
                 s.insert_primitive(Quad {
                     bounds: bounds(20., 40., 4., 12.),
@@ -3654,15 +3651,12 @@ mod tests {
         let dispatches_after_1 = partial.effects.dispatches;
         assert_eq!(dispatches_after_1, 1);
 
-        // Frame 2: same visuals with swapped kept Rc handles -> zero GPU runs, zero dispatches.
         let frame2 = build_scene(&images_swapped, false);
         let runs_before_2 = partial.effects.runs();
         partial.render_changes(&frame2, CLEAR, 1)?;
         assert_eq!(partial.effects.runs(), runs_before_2);
         assert_eq!(partial.effects.dispatches, dispatches_after_1);
 
-        // Frame 3: caret appears above the filter while kept Rc handles swap again ->
-        // pixel-identical to full redraw AND filter compute dispatch is skipped via cache!
         let frame3 = build_scene(&images_a, true);
         partial.render_changes(&frame3, CLEAR, 1)?;
         let got3 = partial.read_render_target(WindowBackgroundAppearance::Opaque)?;
