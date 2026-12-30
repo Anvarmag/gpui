@@ -468,10 +468,8 @@ fn blend_straight_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], opacit
     }
 }
 
-/// How many blocks are tested and copied at once where a picture is opaque for long.
 const STEP: usize = 4;
 
-/// The pixels of a block as two numbers, which take half as many tests as four.
 #[inline(always)]
 fn pairs([a, b, c, d]: [u32; 4]) -> [u64; 2] {
     let pair = |one, other| u64::from(one) | u64::from(other) << 32;
@@ -485,8 +483,6 @@ fn block_is_opaque(block: [u32; 4]) -> bool {
     one & other & ALPHAS == ALPHAS
 }
 
-/// Whether blending the block changes nothing. A premultiplied pixel without alpha can still
-/// hold light.
 #[inline(always)]
 fn block_is_empty(block: [u32; 4]) -> bool {
     let [one, other] = pairs(block);
@@ -511,7 +507,6 @@ fn blend_premultiplied_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], o
             opaque += 1;
             if opaque == STEP {
                 opaque = 0;
-                // Soft edges and small details rarely get here, or fail this look at both ends.
                 if let Some(last) = pixel_blocks.get(i + STEP - 1)
                     && pixel_blocks[i][0] & last[3] >= ALPHA
                 {
@@ -533,8 +528,6 @@ fn blend_premultiplied_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], o
     }
 }
 
-/// Copies whole steps up to the first one that isn't opaque, and returns how many blocks that
-/// were. The rest is left to the caller.
 #[inline(never)]
 fn copy_opaque_steps(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]]) -> usize {
     let (steps, _) = blocks.as_chunks_mut::<STEP>();
@@ -1079,7 +1072,6 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected, "{case}, opacity {opacity}");
         };
-        // Nothing, light without alpha, the last alpha that isn't opaque, and a soft color.
         for other in [0, 0x0030_2010, 0xfe80_4020, 0x8040_2010] {
             for len in 0..=70 {
                 for start in 0..=len.min(16) {
@@ -1092,7 +1084,6 @@ mod tests {
                 }
                 check(&opaque[..len], FULL / 2, &format!("{len} faded"));
             }
-            // One other pixel at each place of an opaque row.
             for at in 0..70 {
                 let mut pixels = opaque;
                 pixels[at] = other;
