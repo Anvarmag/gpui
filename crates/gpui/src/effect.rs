@@ -901,12 +901,23 @@ impl EffectImages {
         self.images.clear();
         for placed in scene.customs.iter().filter_map(crate::PaintCustom::effect) {
             for step in &placed.effect.steps {
-                if let EffectStep::Program { program, .. } = step {
-                    self.programs.push(Arc::downgrade(program));
+                match step {
+                    EffectStep::Program { program, .. } => {
+                        self.programs.push(Arc::downgrade(program));
+                    }
+                    EffectStep::Compute { .. } | EffectStep::Draw { .. } => {}
                 }
                 for binding in step.bindings() {
-                    if let EffectBinding::Image(image) = binding {
-                        self.images.push(Rc::downgrade(image));
+                    match binding {
+                        EffectBinding::Image(image) => self.images.push(Rc::downgrade(image)),
+                        EffectBinding::Frame
+                        | EffectBinding::FramePixel
+                        | EffectBinding::Texture(_)
+                        | EffectBinding::TextureMip(..)
+                        | EffectBinding::LinearSampler
+                        | EffectBinding::Uniform(_)
+                        | EffectBinding::Storage(_)
+                        | EffectBinding::Target => {}
                     }
                 }
             }
@@ -1671,7 +1682,6 @@ mod tests {
         let img_uncanonical = make_kept();
 
         let mut scene = Scene::default();
-        // 1. Canonical single-step kept writer (hits writer_content_keys fast path).
         scene.insert_primitive(crate::PaintCustom::backdrop_effect(
             Rc::new(BackdropEffect {
                 bounds: rect(0., 0., 32., 32.),
@@ -1695,7 +1705,6 @@ mod tests {
                 bounds: rect(0., 0., 32., 32.),
             },
         ));
-        // 2. Single-step kept writer that also reads another kept image.
         scene.insert_primitive(crate::PaintCustom::backdrop_effect(
             Rc::new(BackdropEffect {
                 bounds: rect(0., 0., 32., 32.),
@@ -1718,7 +1727,6 @@ mod tests {
                 bounds: rect(0., 0., 32., 32.),
             },
         ));
-        // 3. Multi-step kept writer.
         scene.insert_primitive(crate::PaintCustom::backdrop_effect(
             Rc::new(BackdropEffect {
                 bounds: rect(0., 0., 32., 32.),
@@ -1753,7 +1761,6 @@ mod tests {
                 bounds: rect(0., 0., 32., 32.),
             },
         ));
-        // 4. Uncanonicalizable kept writer (blended first write).
         scene.insert_primitive(crate::PaintCustom::backdrop_effect(
             Rc::new(BackdropEffect {
                 bounds: rect(0., 0., 32., 32.),

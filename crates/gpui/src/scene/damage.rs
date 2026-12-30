@@ -725,11 +725,9 @@ impl FrameDamage {
     }
 
     fn finish_batches(&mut self) {
-        if !self.batches.is_empty() {
-            let batches_used = self.batches.len();
-            self.batches.clear();
-            shrink_vec(&mut self.batches, &mut self.batches_retention, batches_used);
-        }
+        let batches_used = self.batches.len();
+        self.batches.clear();
+        shrink_vec(&mut self.batches, &mut self.batches_retention, batches_used);
     }
 
     fn plan_filters(&self, scene: &Scene, target: FrameTarget) -> Vec<(usize, u64, usize)> {
@@ -1725,8 +1723,6 @@ fn matches_into(
 /// slot is tried. At least half of the slots stay free.
 struct KeyTable<'a> {
     items: &'a [Painted],
-    /// High 32 bits store the upper half of the item's key as a fingerprint; low 32 bits store the
-    /// index in `items` (with `PAIRED` set once exhausted) or `FREE`.
     slots: &'a mut Vec<u64>,
 }
 
@@ -3138,6 +3134,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_frames_release_oversized_batch_storage() {
+        use crate::buffer_retention::{SHRINK_FRAMES, min_capacity_for};
+
+        let mut scene = Scene::default();
+        let limit = min_capacity_for::<PrimitiveBatch>();
+        for _ in 0..=limit {
+            scene.insert_primitive(quad(5., 5.));
+            scene.insert_primitive(monochrome_sprite(5., 5.));
+        }
+        scene.finish();
+        let mut damage = FrameDamage::default();
+        damage.advance(&scene, &AtlasChanges::default(), TARGET, 1);
+        assert!(damage.batches.capacity() > limit);
+        for _ in 0..SHRINK_FRAMES {
+            advance(&mut damage, &[], TARGET, 1);
+        }
+        assert_eq!(damage.batches.capacity(), 0);
+    }
+
+    #[test]
     fn frame_damage_reuses_and_shrinks_buffers_across_frames() {
         use crate::buffer_retention::SHRINK_FRAMES;
 
@@ -3953,7 +3969,6 @@ mod tests {
         ));
         scene.finish();
 
-        // Empty damage returns empty.
         assert!(
             Damage::default()
                 .over_effects(&scene, size, true)
@@ -3961,7 +3976,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Full-target damage stays unchanged without scanning effects.
         let mut full = Damage::default();
         full.add(DamageRegion {
             left: 0,
@@ -3972,7 +3986,6 @@ mod tests {
         assert_eq!(full.over_effects(&scene, size, false).bounds, full.bounds);
         assert_eq!(full.over_effects(&scene, size, true).bounds, full.bounds);
 
-        // Single region expands through chained backdrop effects.
         let mut single = Damage::default();
         single.add(DamageRegion {
             left: 5,
@@ -3992,7 +4005,6 @@ mod tests {
         assert_eq!(single_dense.bounds, expected);
         assert!(single_sparse.sparse_regions().is_none());
 
-        // Dense multi-region damage with an effect only in the gap expands bounds via cover_reads.
         let mut gap_scene = Scene::default();
         let gap_only = test_effects::channel_rotation([50., 50., 130., 130.], size);
         gap_scene.insert_primitive(PaintCustom::backdrop_effect(
