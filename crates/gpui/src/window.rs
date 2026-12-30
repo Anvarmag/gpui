@@ -8438,7 +8438,7 @@ impl Window {
                     glyphs,
                     &self.text_system,
                     self.sprite_atlas.as_ref(),
-                    |bounds, tile| direct.push_visible(sprite(bounds, tile), bounds),
+                    |bounds, tile| direct.push(sprite(bounds, tile), bounds),
                 );
             }
             return self.glyph_cache.resolve_run(
@@ -14038,6 +14038,40 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[gpui::test]
+    fn a_fractional_glyph_ending_at_the_clip_edge_is_culled(cx: &mut TestAppContext) {
+        use crate::{FontId, GlyphId, text_system::font_resolution_tests::CountingTextSystem};
+        use std::sync::Arc;
+
+        let mut cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(CountingTextSystem::new(1)))
+            .build();
+        test_paint_at_scales(&mut cx, |window| {
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: Bounds::new(Point::default(), size(px(100.), px(100.))),
+                }),
+                |window| {
+                    window.paint_layer(|window| {
+                        let x = -8.75 / window.scale_factor();
+                        window
+                            .paint_glyph(
+                                point(px(x), px(12.)),
+                                FontId(1),
+                                GlyphId(42),
+                                px(14.),
+                                crate::black(),
+                            )
+                            .unwrap();
+                    });
+                },
+            );
+            assert!(window.flatten_painted_scene().monochrome_sprites.is_empty());
+        });
+        cx.quit();
     }
 
     #[gpui::test]

@@ -2472,7 +2472,6 @@ pub(crate) struct DirectSpriteInserter<'a, S: GlyphSprite> {
 }
 
 impl<S: GlyphSprite> DirectSpriteInserter<'_, S> {
-    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn push(&mut self, sprite: S, bounds: Bounds<ScaledPixels>) {
         let left = bounds.origin.x.0.max(self.mask_left);
@@ -2482,16 +2481,6 @@ impl<S: GlyphSprite> DirectSpriteInserter<'_, S> {
         if !(right > left && bottom > top) {
             return;
         }
-        self.push_visible(sprite, bounds);
-    }
-
-    #[inline(always)]
-    pub(crate) fn push_visible(&mut self, sprite: S, bounds: Bounds<ScaledPixels>) {
-        let left = bounds.origin.x.0.max(self.mask_left);
-        let top = bounds.origin.y.0.max(self.mask_top);
-        let right = (bounds.origin.x.0 + bounds.size.width.0).min(self.mask_right);
-        let bottom = (bounds.origin.y.0 + bounds.size.height.0).min(self.mask_bottom);
-        debug_assert!(right > left && bottom > top);
         self.min_x = self.min_x.min(left);
         self.min_y = self.min_y.min(top);
         self.max_x = self.max_x.max(right);
