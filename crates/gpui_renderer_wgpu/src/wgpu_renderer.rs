@@ -758,6 +758,8 @@ struct WgpuRendererCore {
     custom: custom::Cache,
     effects: effect::Effects,
     initial_effect_frame: EffectTiming,
+    #[cfg(not(target_family = "wasm"))]
+    device_errors: Arc<DeviceErrorState>,
     resources: WgpuResources,
     atlas: Rc<WgpuAtlas>,
     gamma_offset: u64,
@@ -2288,8 +2290,13 @@ impl SurfaceRenderer {
         })
     }
 
-    pub fn initial_effect_frame_time(&self) -> Option<std::time::Duration> {
-        self.core()?.initial_effect_frame.request()
+    /// Times one frame with effects. On a GPU without timestamp queries, `executor` polls for its
+    /// completion until the answer is known or the renderer is dropped.
+    pub fn initial_effect_frame_time(
+        &self,
+        executor: &gpui::BackgroundExecutor,
+    ) -> Option<std::time::Duration> {
+        self.core()?.initial_effect_frame.request(executor)
     }
 
     pub fn max_texture_size(&self) -> u32 {
@@ -2634,6 +2641,8 @@ impl WgpuRendererCore {
         Self {
             custom: Default::default(),
             initial_effect_frame: EffectTiming::default(),
+            #[cfg(not(target_family = "wasm"))]
+            device_errors: Arc::clone(context.errors()),
             effects: effect::Effects::new(
                 &context.adapter,
                 &device,
@@ -3068,8 +3077,9 @@ impl WgpuRendererCore {
                 sample,
             );
         }
+        let can_time = effects_on && queries.is_none() && !scissors.is_empty();
         if !scissors.is_empty() {
-            let mut sample = if effects_on && queries.is_none() {
+            let mut sample = if can_time {
                 self.initial_effect_frame.begin(&self.resources.device)
             } else {
                 None
@@ -3108,10 +3118,28 @@ impl WgpuRendererCore {
         }
         let _stage = gpui::enter_frame_stage(gpui::FrameStage::Submit);
 
-        Ok(self
+        #[cfg(not(target_family = "wasm"))]
+        let timed = can_time
+            .then(|| {
+                let queue = &self.resources.queue;
+                let earlier = self
+                    .initial_effect_frame
+                    .before_submission(&self.resources.device, queue)?;
+                Some((earlier, self.device_errors.current_generation()))
+            })
+            .flatten();
+        let submission = self
             .resources()
             .queue
-            .submit(std::iter::once(encoder.finish())))
+            .submit(std::iter::once(encoder.finish()));
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((earlier, errors)) = timed
+            && self.device_errors.current_generation() == errors
+        {
+            self.initial_effect_frame
+                .watch(&self.resources.device, &self.resources.queue, earlier);
+        }
+        Ok(submission)
     }
 
     /// Draws `parts` of `scene`, which don't overlap, or all of it if that is `[None]`. Each batch is drawn in every
@@ -5430,23 +5458,29 @@ trait FrameQueries {
 
 #[derive(Default)]
 struct EffectTiming {
-    requested: std::cell::Cell<bool>,
+    requested: RefCell<Option<gpui::BackgroundExecutor>>,
     pending: Option<EffectSample>,
     result: Option<Arc<std::sync::OnceLock<std::time::Duration>>>,
+    #[cfg(not(target_family = "wasm"))]
+    watch: Option<gpui::Task<()>>,
 }
 
 impl EffectTiming {
-    fn request(&self) -> Option<std::time::Duration> {
+    fn request(&self, executor: &gpui::BackgroundExecutor) -> Option<std::time::Duration> {
         if let Some(result) = &self.result {
             result.get().copied()
         } else {
-            self.requested.set(true);
+            self.requested
+                .borrow_mut()
+                .get_or_insert_with(|| executor.clone());
             None
         }
     }
 
     fn begin(&self, device: &wgpu::Device) -> Option<EffectSample> {
-        if !self.requested.get() || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        if self.requested.borrow().is_none()
+            || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
             return None;
         }
         let set = device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -5457,6 +5491,44 @@ impl EffectTiming {
         Some(EffectSample { set, count: 0 })
     }
 
+    /// Marks the end of the work before the requested frame if the GPU has no timestamp queries.
+    #[cfg(not(target_family = "wasm"))]
+    fn before_submission(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<Arc<AtomicBool>> {
+        let has_queries = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        (!has_queries && self.requested.borrow().is_some()).then(|| submitted_work_done(queue))
+    }
+
+    /// Times the submission that was just made. Dropping `self` cancels it.
+    #[cfg(not(target_family = "wasm"))]
+    fn watch(&mut self, device: &Arc<wgpu::Device>, queue: &wgpu::Queue, earlier: Arc<AtomicBool>) {
+        let Some(executor) = self.requested.take() else {
+            return;
+        };
+        // The executor's clock can stand still while a window draws.
+        let now = std::time::Instant::now;
+        let submitted = now();
+        let done = submitted_work_done(queue);
+        let result = self.result.insert(Arc::default()).clone();
+        // A canceled task can live until its thread is free, and it must not keep the GPU.
+        let device = Arc::downgrade(device);
+        // Waiting inside `poll` would hold up `present`, which needs the same lock.
+        let poll = move || {
+            device
+                .upgrade()
+                .is_some_and(|device| device.poll(wgpu::PollType::Poll).is_ok())
+        };
+        self.watch = Some(executor.clone().spawn(async move {
+            let time = time_submission(executor, now, submitted, earlier, done, poll).await;
+            if let Some(time) = time {
+                let _ = result.set(time);
+            }
+        }));
+    }
+
     fn finish(
         &mut self,
         device: &wgpu::Device,
@@ -5464,7 +5536,7 @@ impl EffectTiming {
         encoder: &mut wgpu::CommandEncoder,
         sample: EffectSample,
     ) {
-        self.requested.set(false);
+        self.requested.take();
         let result = self.result.insert(Arc::default()).clone();
         if sample.count < 4 || sample.count > EffectSample::CAPACITY {
             return;
@@ -5500,6 +5572,48 @@ impl EffectTiming {
                 }
             }
         });
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn submitted_work_done(queue: &wgpu::Queue) -> Arc<AtomicBool> {
+    let done = Arc::new(AtomicBool::new(false));
+    queue.on_submitted_work_done({
+        let done = done.clone();
+        move || done.store(true, Ordering::Release)
+    });
+    done
+}
+
+/// Polls until a submission is `done`, for one second at most.
+///
+/// The time is rather too long than too short: it starts at the last poll that still found
+/// `earlier` work running. It leaves out what the GPU did before `submit` returned.
+#[cfg(not(target_family = "wasm"))]
+async fn time_submission(
+    executor: gpui::BackgroundExecutor,
+    now: impl Fn() -> std::time::Instant,
+    submitted: std::time::Instant,
+    earlier: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    mut poll: impl FnMut() -> bool,
+) -> Option<std::time::Duration> {
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(500);
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    let mut start = submitted;
+    loop {
+        let asked = now();
+        if asked - submitted >= TIMEOUT || !poll() {
+            return None;
+        }
+        if done.load(Ordering::Acquire) {
+            return Some(now() - start);
+        }
+        if !earlier.load(Ordering::Acquire) {
+            start = asked;
+        }
+        executor.timer(POLL_INTERVAL).await;
     }
 }
 

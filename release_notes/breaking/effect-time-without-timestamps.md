@@ -1,0 +1,1 @@
+gpui_renderer_wgpu: `WgpuRenderer::initial_effect_frame_time` takes the application's `BackgroundExecutor`. It uses the executor to answer on GPUs without timestamp queries too, with an estimate that is rather too long than too short.

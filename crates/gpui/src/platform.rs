@@ -1791,7 +1791,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
-    #[doc = "Requests the GPU duration of the first frame with backdrop effects. Returns None until measured or if unsupported."]
+    #[doc = "Requests the GPU duration of the first frame with backdrop effects, measured or estimated. Returns None until measured or if unsupported."]
     fn initial_effect_frame_time(&self) -> Option<std::time::Duration> {
         None
     }
