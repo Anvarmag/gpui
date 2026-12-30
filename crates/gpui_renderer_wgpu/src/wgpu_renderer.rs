@@ -2773,6 +2773,23 @@ impl WgpuRendererCore {
             clear_color
         };
 
+        if damage.is_none()
+            && self.effects.supports(target.usage())
+            && self.effects.pool.needs_filter_plan(scene)
+        {
+            self.damage.advance_with_effects(
+                scene,
+                &self.atlas.take_changes(),
+                gpui::FrameTarget {
+                    width: size.width.0 as u32,
+                    height: size.height.0 as u32,
+                    clear_color: [clear_color.r, clear_color.g, clear_color.b, clear_color.a]
+                        .map(|channel| channel as f32),
+                },
+                0,
+                &mut self.effects.pool,
+            );
+        }
         self.atlas.before_frame();
 
         let gamma_params = GammaParams {

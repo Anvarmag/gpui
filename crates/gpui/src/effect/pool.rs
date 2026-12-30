@@ -98,6 +98,10 @@ impl<K, T> Default for EffectTexturePool<K, T> {
 }
 
 impl<K: EffectPoolKey, T: Clone> EffectTexturePool<K, T> {
+    pub fn needs_filter_plan(&self, scene: &crate::Scene) -> bool {
+        !self.planned && scene.has_cacheable_filters()
+    }
+
     pub(crate) fn plan(&mut self, filters: Vec<(usize, u64, usize)>, reset: bool) -> Vec<usize> {
         self.planned = true;
         self.filters = filters;

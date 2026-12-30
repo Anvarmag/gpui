@@ -524,7 +524,10 @@ impl PlacedEffect {
             steps,
         } = &**effect;
         let mut hasher = DefaultHasher::new();
-        (bounds, clip, textures, count).hash(&mut hasher);
+        (bounds, textures, count).hash(&mut hasher);
+        if count == steps.len() {
+            clip.hash(&mut hasher);
+        }
         for step in &steps[..count] {
             step.hash_content(&mut hasher);
         }

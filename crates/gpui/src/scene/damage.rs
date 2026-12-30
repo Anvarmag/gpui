@@ -604,6 +604,19 @@ pub struct FrameDamage {
     recent: VecDeque<Damage>,
 }
 
+impl Scene {
+    pub(crate) fn has_cacheable_filters(&self) -> bool {
+        const MAX_EFFECTS_TO_SCAN: usize = 16;
+        self.customs.len() <= MAX_EFFECTS_TO_SCAN
+            && self.composite_groups().is_empty()
+            && self
+                .customs
+                .iter()
+                .filter_map(PaintCustom::effect)
+                .any(|placed| placed.effect.filter_end().is_some())
+    }
+}
+
 impl FrameDamage {
     #[doc(hidden)]
     pub fn advance_with_effects<K: crate::EffectPoolKey, T: Clone>(
@@ -620,16 +633,7 @@ impl FrameDamage {
         self.effect_environment = scene.effect_environment;
         let mut damage = self.advance(scene, atlas, target, buffer_count);
         let mut filters = Vec::new();
-        const MAX_EFFECTS_TO_SCAN: usize = 16;
-        if self.target.is_some()
-            && scene.customs.len() <= MAX_EFFECTS_TO_SCAN
-            && scene.composite_groups().is_empty()
-            && scene
-                .customs
-                .iter()
-                .filter_map(PaintCustom::effect)
-                .any(|placed| placed.effect.filter_end().is_some())
-        {
+        if self.target.is_some() && scene.has_cacheable_filters() {
             let mut start = 0;
             let mut below: Vec<(DamageRegion, u64, &crate::BackdropEffect)> = Vec::new();
             for batch in scene.batches() {
@@ -721,7 +725,11 @@ impl FrameDamage {
             painted_in_order(scene, &self.batches, &mut self.scratch.next_painted);
         }
         let measure = regions_in_order(scene, &self.batches);
-        if has_outside_content || self.target != Some(target) || buffer_count > self.recent.len() {
+        if buffer_count == 0
+            || has_outside_content
+            || self.target != Some(target)
+            || buffer_count > self.recent.len()
+        {
             measure_primitives(&self.painted, &mut self.scratch.next_painted, measure);
             self.target = (!has_outside_content).then_some(target);
             self.recent.clear();

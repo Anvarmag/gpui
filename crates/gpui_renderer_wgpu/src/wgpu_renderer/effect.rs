@@ -2461,6 +2461,56 @@ mod tests {
     }
 
     #[test]
+    fn only_filters_above_changed_pixels_run_on_a_full_redraw() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut reference = WgpuHeadlessRenderer::new()?;
+        for (y, expected) in [(32., 2), (40., 2), (0., 3), (60., 5)] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+            scene.insert_primitive(quad(0., y, 64., 4., gpui::blue()));
+            for top in [0., 48.] {
+                paint(
+                    &mut scene,
+                    test_effects::channel_rotation([0., top, 64., 16.], SIZE),
+                    64.,
+                );
+            }
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size())?;
+            reference.core.effects.release_temporaries();
+            let fresh = reference.render_scene_to_image(&scene, size())?;
+            assert_eq!(image.pixels(), fresh.pixels());
+            assert_eq!(renderer.core.effects.dispatches, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_frames_reuse_only_the_unchanged_source_behind_a_moving_clip() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for (width, color, expected) in [
+            (32., gpui::red(), 1),
+            (48., gpui::red(), 1),
+            (48., gpui::blue(), 2),
+            (32., gpui::blue(), 2),
+        ] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., color));
+            paint(
+                &mut scene,
+                test_effects::channel_rotation([0., 0., 64., 64.], SIZE),
+                width,
+            );
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size())?;
+            let reference = WgpuHeadlessRenderer::new()?.render_scene_to_image(&scene, size())?;
+            assert_eq!(image.pixels(), reference.pixels());
+            assert_eq!(renderer.core.effects.dispatches, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_effects_that_read_the_frame_keep_a_snapshot() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let mut image_only = Scene::default();
