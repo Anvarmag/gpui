@@ -60,6 +60,10 @@ pub(super) struct TestWindowState {
     platform: Weak<TestPlatform>,
     sprite_atlas: Rc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
+    #[cfg(any(test, feature = "test-support"))]
+    system_layers: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    target: Option<(crate::SystemLayer, crate::BgraImage)>,
     callbacks: Rc<WindowCallbacks>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
@@ -143,6 +147,14 @@ impl HasDisplayHandle for TestWindow {
 }
 
 impl TestWindow {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc = "Compose an opaque system target in software during headless captures."]
+    pub fn simulate_system_layers(&self, enabled: bool) {
+        let mut state = self.state.borrow_mut();
+        state.system_layers = enabled;
+        state.target = None;
+    }
+
     pub(super) fn from_state(state: Rc<RefCell<TestWindowState>>) -> Self {
         Self {
             state,
@@ -219,6 +231,10 @@ impl TestWindow {
             handle,
             sprite_atlas,
             renderer,
+            #[cfg(any(test, feature = "test-support"))]
+            system_layers: false,
+            #[cfg(any(test, feature = "test-support"))]
+            target: None,
             callbacks: Rc::default(),
             title: params
                 .titlebar
@@ -689,6 +705,24 @@ impl PlatformWindow for TestWindow {
         self.state.borrow_mut().focused_native_view = id;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn system_layer_target(&self, layer: &crate::SystemLayer) -> Option<crate::LayerTarget> {
+        let state = self.state.borrow();
+        if !state.system_layers || !layer.opaque || layer.opacity != 1.0 {
+            return None;
+        }
+        Some(match &state.target {
+            Some((old, _))
+                if old.id == layer.id
+                    && old.revision == layer.revision
+                    && old.size == layer.size =>
+            {
+                crate::LayerTarget::Reuse
+            }
+            _ => crate::LayerTarget::Draw,
+        })
+    }
+
     fn draw_if_changed(&self, scene: &Scene) -> DrawOutcome {
         if self.state.borrow_mut().keep_unchanged_frames {
             return DrawOutcome::Unchanged;
@@ -723,9 +757,47 @@ impl PlatformWindow for TestWindow {
         let scale_factor = self.scale_factor();
         let mut state = self.state.borrow_mut();
         let size = state.bounds.size;
-        if let Some(renderer) = &mut state.renderer {
+        let TestWindowState {
+            renderer, target, ..
+        } = &mut *state;
+        if let Some(renderer) = renderer {
             let device_size: Size<DevicePixels> = size.to_device_pixels(scale_factor);
-            renderer.render_scene_to_image(scene, device_size)
+            let image = renderer.render_scene_to_image(scene, device_size)?;
+            if scene.system_layers.is_empty() {
+                *target = None;
+                return Ok(image);
+            }
+            let [frame] = scene.system_layers.as_slice() else {
+                anyhow::bail!("expected one system target");
+            };
+            let layer = &frame.layer;
+            if let Some(content) = &frame.content {
+                *target = Some((
+                    layer.clone(),
+                    renderer.render_scene_to_image(content, layer.size)?,
+                ));
+            }
+            let (_, buffer) = target
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing system target"))?;
+            let mut bytes = image.into_bytes();
+            let visible = Bounds::new(layer.position, layer.crop.size)
+                .intersect(&layer.clip)
+                .intersect(&Bounds::new(Point::default(), device_size));
+            let source = layer.crop.origin + (visible.origin - layer.position);
+            for y in 0..visible.size.height.0 {
+                let from = ((source.y.0 + y) * layer.size.width.0 + source.x.0) as usize * 4;
+                let to = ((visible.origin.y.0 + y) * device_size.width.0 + visible.origin.x.0)
+                    as usize
+                    * 4;
+                let len = visible.size.width.0 as usize * 4;
+                bytes[to..to + len].copy_from_slice(&buffer.as_bytes()[from..from + len]);
+            }
+            crate::BgraImage::from_bgra(
+                device_size.width.0 as u32,
+                device_size.height.0 as u32,
+                bytes,
+            )
         } else {
             anyhow::bail!("render_to_image not available: no HeadlessRenderer configured")
         }

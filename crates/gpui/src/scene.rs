@@ -230,6 +230,7 @@ struct SceneRetention {
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
+    pub system_layers: Vec<crate::SystemLayerFrame>,
     pub(crate) effect_environment: (f32, crate::WindowAppearance),
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
@@ -314,6 +315,7 @@ impl Scene {
     }
 
     pub fn clear(&mut self) {
+        self.system_layers.clear();
         let has_activity = self.has_activity
             || !self.shadows.is_empty()
             || !self.quads.is_empty()

@@ -4898,7 +4898,7 @@ impl Window {
 
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
-    #[cfg(feature = "bench-support")]
+    #[cfg(any(feature = "bench-support", feature = "test-support", test))]
     pub fn rendered_scene(&self) -> &Scene {
         &self.rendered_frame.scene
     }
@@ -6261,6 +6261,9 @@ impl Window {
         } else {
             self.platform_window.draw_if_changed(scene)
         };
+        if matches!(outcome, crate::DrawOutcome::Deferred) && !scene.system_layers.is_empty() {
+            self.refresh();
+        }
         match outcome {
             crate::DrawOutcome::Presented => {
                 #[cfg(feature = "profiler")]
@@ -7108,6 +7111,51 @@ impl Window {
         let result = f(self);
         self.corner_curve = previous;
         result
+    }
+
+    #[doc = "Record an independent surface at the root. On refusal the caller paints inline."]
+    pub fn paint_system_layer(
+        &mut self,
+        layer: crate::SystemLayer,
+        paint: impl FnOnce(&mut Self),
+    ) -> bool {
+        self.invalidator.debug_assert_paint();
+        if !self.rendered_frame.records.is_at_root() || self.element_opacity != 1. {
+            return false;
+        }
+        let Some(target) = self.platform_window.system_layer_target(&layer) else {
+            return false;
+        };
+        let content = match target {
+            crate::LayerTarget::Reuse => None,
+            crate::LayerTarget::Draw => {
+                let parent = std::mem::take(&mut self.rendered_frame.scene);
+                let bounds = Bounds::new(
+                    Point::default(),
+                    layer.size.map(|v| px(v.0 as f32 / self.scale_factor)),
+                );
+                self.content_mask_stack.push(ContentMask { bounds });
+                let end = self.content_clip_end.replace(bounds.bottom_right());
+                let snapped = self.snapped_content_mask;
+                self.snapped_content_mask = ContentMask {
+                    bounds: bounds.scale(self.scale_factor),
+                };
+                paint(self);
+                self.snapped_content_mask = snapped;
+                self.content_clip_end = end;
+                self.content_mask_stack.pop();
+                let mut content =
+                    Box::new(std::mem::replace(&mut self.rendered_frame.scene, parent));
+                content.effect_environment = (self.scale_factor, self.appearance);
+                content.finish();
+                Some(content)
+            }
+        };
+        self.rendered_frame
+            .scene
+            .system_layers
+            .push(crate::SystemLayerFrame { layer, content });
+        true
     }
 
     /// Invoke the given function with the given content mask after intersecting it

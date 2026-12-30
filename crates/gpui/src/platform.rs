@@ -1776,6 +1776,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         self.callbacks().appearance_changed.set(callback);
     }
 
+    #[doc = "Reserve a system target until draw. None keeps this content in the window."]
+    fn system_layer_target(&self, _layer: &crate::SystemLayer) -> Option<crate::LayerTarget> {
+        None
+    }
+
     fn draw(&self, scene: &Scene) -> DrawOutcome;
     /// Draws a rebuilt scene that doesn't have to be presented for its own sake. A platform
     /// that knows the screen already shows it can return [`DrawOutcome::Unchanged`].

@@ -74,6 +74,7 @@ mod style_highlight_tests;
 mod styled;
 mod subscription;
 mod svg_renderer;
+mod system_layers;
 mod taffy;
 #[cfg(test)]
 mod text_style_tests;
@@ -398,6 +399,9 @@ pub use subscription::Subscription;
 pub use svg_renderer::{
     ParsedSvg, RenderSvgParams, SMOOTH_SVG_SCALE_FACTOR, SvgAlphaMask, SvgRenderer, SvgSize,
     SvgTextFont,
+};
+pub use system_layers::{
+    LayerTarget, SystemLayer, SystemLayerFrame, SystemLayerId, system_layers_enabled,
 };
 pub use taffy::{AvailableSpace, LayoutId};
 #[cfg(any(test, feature = "test-support"))]

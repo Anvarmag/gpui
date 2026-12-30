@@ -2367,6 +2367,74 @@ impl SurfaceRenderer {
         self.draw_with_outcome(scene).is_presented()
     }
 
+    pub fn layer_format(&self) -> Option<wgpu::TextureFormat> {
+        self.core()
+            .filter(|_| {
+                !self.device_lost()
+                    && !self.draws_on_processor()
+                    && self.device_errors.current_generation() == self.observed_error_generation
+            })
+            .map(|core| core.target_format)
+    }
+
+    pub fn record_layer_frame(&mut self, scene: &Scene) {
+        let mut shown = self.shown.take().unwrap_or_default();
+        if shown.record(scene) {
+            self.shown = Some(shown);
+        }
+        if let Some(core) = self.core_mut() {
+            if core.kept_frame.take().is_some() {
+                core.damage.reset();
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if core.atlas.take_dropped_textures() {
+                core.atlas.schedule_reclaim_poll();
+            }
+        }
+    }
+
+    pub fn draw_layer(
+        &mut self,
+        scene: &Scene,
+        texture: &wgpu::Texture,
+        damage: &[Bounds<DevicePixels>],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.layer_format() == Some(texture.format()),
+            "incompatible layer target"
+        );
+        anyhow::ensure!(
+            texture
+                .usage()
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+            "missing render attachment"
+        );
+        if damage.is_empty() {
+            return Ok(());
+        }
+        let size = gpui::size(
+            DevicePixels(texture.width() as i32),
+            DevicePixels(texture.height() as i32),
+        );
+        let full = damage == [Bounds::new(Default::default(), size)];
+        let core = self.core_mut().context("layer device unavailable")?;
+        anyhow::ensure!(
+            !scene.has_effects() || core.effects.supports(texture.usage()),
+            "layer target cannot sample the frame"
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        core.render_frame_damaged(
+            scene,
+            texture,
+            &view,
+            size,
+            wgpu::Color::TRANSPARENT,
+            (!full).then_some(damage),
+            None,
+            None,
+        )
+    }
+
     pub fn draw_with_outcome(&mut self, scene: &Scene) -> WgpuDrawOutcome {
         let crop = self.frame_crop();
         let mut shown = self.shown.take().unwrap_or_default();

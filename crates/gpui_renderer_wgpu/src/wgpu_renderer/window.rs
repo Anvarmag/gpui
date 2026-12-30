@@ -323,6 +323,27 @@ impl WindowRenderer {
         self.draw_with_outcome(scene).is_presented()
     }
 
+    pub fn layer_format(&self) -> Option<wgpu::TextureFormat> {
+        self.ready()?.layer_format()
+    }
+
+    pub fn record_layer_frame(&mut self, scene: &Scene) {
+        if let Some(renderer) = self.ready_mut() {
+            renderer.record_layer_frame(scene);
+        }
+    }
+
+    pub fn draw_layer(
+        &mut self,
+        scene: &Scene,
+        texture: &wgpu::Texture,
+        damage: &[gpui::Bounds<DevicePixels>],
+    ) -> anyhow::Result<()> {
+        self.ready_mut()
+            .ok_or_else(|| anyhow::anyhow!("layer device unavailable"))?
+            .draw_layer(scene, texture, damage)
+    }
+
     pub fn draw_with_outcome(&mut self, scene: &Scene) -> WgpuDrawOutcome {
         match &mut self.state {
             State::Ready(renderer) => renderer.draw_with_outcome(scene),
