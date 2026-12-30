@@ -2744,6 +2744,7 @@ pub struct Window {
     long_press_capture: Option<EntityId>,
     long_press_cleanup: Option<Box<dyn FnOnce(&mut Window)>>,
     refreshing: bool,
+    canvas: Option<replay::RetainedCanvas>,
     /// Whether every view on screen was drawn during the active drag.
     drag_drawn: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
@@ -4077,6 +4078,7 @@ impl Window {
             long_press_capture: None,
             long_press_cleanup: None,
             refreshing: false,
+            canvas: None,
             drag_drawn: false,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
@@ -5933,6 +5935,11 @@ impl Window {
         self.can_use_subpixel_rendering = can_use_subpixel_rendering;
         self.drawn_text_rendering_mode = text_rendering_mode;
         self.drawn_font_smoothing = font_smoothing;
+        self.a11y.sync_active_flag();
+        let canvas = self
+            .canvas
+            .take()
+            .filter(|canvas| canvas.can_repaint(self, cx));
         self.invalidate_entities();
         self.invalidate_hover_readers();
         cx.clear_accessed_entities();
@@ -5942,6 +5949,20 @@ impl Window {
             #[cfg(feature = "profiler")]
             || self.window_profiler.now(),
         );
+        if let Some(canvas) = canvas
+            && self.repaint_canvas(canvas, cx)
+        {
+            self.dirty_views.clear();
+            self.finish_scene(cx);
+            self.finish_atlas_frame(cx);
+            self.invalidator.set_phase(DrawPhase::None);
+            self.finish_draw(
+                #[cfg(feature = "profiler")]
+                frame_dirty,
+                cx,
+            );
+            return;
+        }
         self.requested_autoscroll = None;
         self.tab_stop_reveal.begin_frame();
 
@@ -6052,29 +6073,7 @@ impl Window {
         self.rasterize_requested_svgs(cx);
         self.text_system().finish_frame();
 
-        #[cfg(feature = "profiler")]
-        {
-            let viewport_size = self.viewport_size;
-            let scale_factor = self.scale_factor();
-            self.debug_frame_overlay.paint(
-                &mut self.rendered_frame.scene,
-                viewport_size,
-                scale_factor,
-            );
-        }
-        self.rendered_frame.scene.effect_environment = (self.scale_factor, self.appearance);
-        self.rendered_frame.scene.finish();
-        self.advance_scene_animations(cx);
-        let painted_images_used = self.rendered_frame.painted_images.len();
-        self.rendered_frame.painted_images.clear();
-        shrink_vec(
-            &mut self.rendered_frame.painted_images,
-            &mut self.rendered_frame.painted_images_retention,
-            painted_images_used,
-        );
-        self.rendered_frame
-            .records
-            .collect_painted_images(&mut self.rendered_frame.painted_images);
+        self.finish_scene(cx);
         let window_control_hitboxes_used = self.rendered_frame.window_control_hitboxes.len();
         self.rendered_frame.window_control_hitboxes.clear();
         shrink_vec(
@@ -6109,20 +6108,7 @@ impl Window {
             }
         }
 
-        self.invalidator.set_phase(DrawPhase::Focus);
-        self.scene_animation_interval
-            .set(self.rendered_frame.scene.animation_frame_interval());
-        self.schedule_idle_atlas_eviction(cx);
-        self.finish_image_atlas_frame(cx);
-        self.evict_unused_sprites(image_atlas::SpriteEvictionMode::OnBudgetExceeded, cx);
-        match self.visibility {
-            WindowVisibility::Visible => {}
-            WindowVisibility::Hidden => {
-                if !self.hidden_release.is_hidden() {
-                    self.update_hidden_release(cx);
-                }
-            }
-        }
+        self.finish_atlas_frame(cx);
         debug_assert!(self.rendered_entity_stack.is_empty());
         // Focus listeners may notify views that this frame drew for the first time.
         cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
@@ -6143,21 +6129,76 @@ impl Window {
         if focus_missed_by_frame || self.focus != focus_before_listeners {
             self.refresh();
         }
+        self.finish_draw(
+            #[cfg(feature = "profiler")]
+            frame_dirty,
+            cx,
+        );
+
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        if was_inspector_picking {
+            self.clear_missing_inspector_hover(cx);
+        }
+    }
+
+    fn finish_scene(&mut self, cx: &mut App) {
+        #[cfg(feature = "profiler")]
+        {
+            let viewport_size = self.viewport_size;
+            let scale_factor = self.scale_factor();
+            self.debug_frame_overlay.paint(
+                &mut self.rendered_frame.scene,
+                viewport_size,
+                scale_factor,
+            );
+        }
+        self.rendered_frame.scene.effect_environment = (self.scale_factor, self.appearance);
+        self.rendered_frame.scene.finish();
+        self.advance_scene_animations(cx);
+        let painted_images_used = self.rendered_frame.painted_images.len();
+        self.rendered_frame.painted_images.clear();
+        shrink_vec(
+            &mut self.rendered_frame.painted_images,
+            &mut self.rendered_frame.painted_images_retention,
+            painted_images_used,
+        );
+        self.rendered_frame
+            .records
+            .collect_painted_images(&mut self.rendered_frame.painted_images);
+    }
+
+    fn finish_atlas_frame(&mut self, cx: &mut App) {
+        self.invalidator.set_phase(DrawPhase::Focus);
+        self.scene_animation_interval
+            .set(self.rendered_frame.scene.animation_frame_interval());
+        self.schedule_idle_atlas_eviction(cx);
+        self.finish_image_atlas_frame(cx);
+        self.evict_unused_sprites(image_atlas::SpriteEvictionMode::OnBudgetExceeded, cx);
+        match self.visibility {
+            WindowVisibility::Visible => {}
+            WindowVisibility::Hidden => {
+                if !self.hidden_release.is_hidden() {
+                    self.update_hidden_release(cx);
+                }
+            }
+        }
+    }
+
+    fn finish_draw(
+        &mut self,
+        #[cfg(feature = "profiler")] frame_dirty: FrameDirtyAccumulator,
+        _cx: &App,
+    ) {
         self.needs_present.set(true);
 
         #[cfg(feature = "profiler")]
         {
             self.window_profiler
-                .set_refresh_interval(self.refresh_interval(cx));
+                .set_refresh_interval(self.refresh_interval(_cx));
             let draw_duration = self
                 .window_profiler
                 .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
             self.debug_frame_overlay.record_frame(draw_duration);
-        }
-
-        #[cfg(any(feature = "inspector", debug_assertions))]
-        if was_inspector_picking {
-            self.clear_missing_inspector_hover(cx);
         }
     }
 
@@ -6354,7 +6395,6 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
-        self.a11y.sync_active_flag();
         if self.a11y.is_active() {
             let scale = self.scale_factor();
             self.a11y.begin_frame(accesskit::Rect {
@@ -6457,6 +6497,13 @@ impl Window {
             size: self.viewport_size.scale(self.scale_factor()),
         });
         root_element.paint(self, cx);
+        if self
+            .canvas
+            .as_ref()
+            .is_some_and(|canvas| canvas.primitives != self.rendered_frame.scene.len())
+        {
+            self.canvas = None;
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
@@ -6834,6 +6881,9 @@ impl Window {
             self.rendered_frame
                 .records
                 .flatten_record(id, &mut self.rendered_frame.scene);
+            if let Some(canvas) = &mut self.canvas {
+                canvas.primitives = self.rendered_frame.scene.len();
+            }
         }
         result
     }

@@ -1306,6 +1306,91 @@ impl Scene {
         }
     }
 
+    pub(crate) fn replay_scrolled<C>(
+        &mut self,
+        recorded: &PaintOperations<C>,
+        down: ScaledPixels,
+        top: ScaledPixels,
+        bottom: ScaledPixels,
+    ) {
+        let moved = |bounds: &mut Bounds<ScaledPixels>, mask: &mut ContentMask<ScaledPixels>| {
+            bounds.origin.y += down;
+            let start = (mask.bounds.top() + down).max(top);
+            let end = (mask.bounds.bottom() + down).min(bottom);
+            mask.bounds.origin.y = start;
+            mask.bounds.size.height = (end - start).max(ScaledPixels(0.));
+            bounds.top() < end && bounds.bottom() > start && end > start
+        };
+        let mut ops = recorded.operations.as_slice();
+        while let [op, rest @ ..] = ops {
+            ops = rest;
+            match op {
+                PaintOperation::Primitives(range) => {
+                    for primitive in &recorded.primitives[range.as_range()] {
+                        match *primitive {
+                            Primitive::Quad(mut quad) => {
+                                if moved(&mut quad.bounds, &mut quad.content_mask) {
+                                    self.insert_quad(quad);
+                                }
+                            }
+                            Primitive::PolychromeSprite(mut sprite) => {
+                                if moved(&mut sprite.bounds, &mut sprite.content_mask) {
+                                    self.insert_polychrome_sprite(sprite);
+                                }
+                            }
+                            Primitive::Underline(mut line) => {
+                                if moved(&mut line.bounds, &mut line.content_mask) {
+                                    self.insert_primitive(line);
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                PaintOperation::MonochromeSprites(range) => {
+                    for mut sprite in recorded.monochrome_sprites[range.as_range()]
+                        .iter()
+                        .copied()
+                    {
+                        if moved(&mut sprite.bounds, &mut sprite.content_mask)
+                            && !self.push_direct_glyph_sprite(
+                                sprite,
+                                sprite.bounds,
+                                sprite.content_mask.bounds,
+                            )
+                        {
+                            self.insert_primitive(sprite);
+                        }
+                    }
+                }
+                PaintOperation::SubpixelSprites(range) => {
+                    for mut sprite in recorded.subpixel_sprites[range.as_range()].iter().copied() {
+                        if moved(&mut sprite.bounds, &mut sprite.content_mask)
+                            && !self.push_direct_glyph_sprite(
+                                sprite,
+                                sprite.bounds,
+                                sprite.content_mask.bounds,
+                            )
+                        {
+                            self.insert_primitive(sprite);
+                        }
+                    }
+                }
+                PaintOperation::FlatLayer(header) => {
+                    if header.bounds.bottom() + down <= top || header.bounds.top() + down >= bottom
+                    {
+                        ops = &rest[header.len as usize + 1..];
+                    } else {
+                        self.push_layer();
+                    }
+                }
+                PaintOperation::StartLayer => self.push_layer(),
+                PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::AnimatedSprite(_) | PaintOperation::Child(_) => unreachable!(),
+            }
+        }
+    }
+
     pub(crate) fn replay_operations<C: Copy>(
         &mut self,
         recorded: &PaintOperations<C>,

@@ -17,8 +17,8 @@ use super::{
     tab_stop::{TabStopMap, TabStopOperation},
 };
 use crate::{
-    App, AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId,
-    Window, WindowControlArea,
+    App, AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, ScaledPixels, Scene,
+    SharedString, TileId, Window, WindowControlArea,
     buffer_retention::{
         BufferRetention, SHRINK_DIVISOR, SHRINK_FRAMES, min_capacity_for, shrink_vec,
     },
@@ -277,13 +277,19 @@ struct RecordedLineLayouts {
     range: Range<LineLayoutIndex>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PaintChild {
+    Still(FrameRecordId),
+    Scrolled(FrameRecordId, ScaledPixels, ScaledPixels, ScaledPixels),
+}
+
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
 #[derive(Default)]
 pub(crate) struct FrameRecord {
     pub(crate) hitboxes: Vec<RecordedHitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     /// Primitives, layers, and markers for child records in exact paint order.
-    pub(crate) paint_operations: PaintOperations<FrameRecordId>,
+    pub(crate) paint_operations: PaintOperations<PaintChild>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
@@ -1372,17 +1378,40 @@ impl FrameRecords {
     /// Begins painting into `id` and inserts a child link and a paint operation
     /// for it into the current parent record.
     pub(crate) fn begin_paint(&mut self, id: FrameRecordId) {
-        self.attach_paint_child(id);
+        self.attach_paint_child(id, PaintChild::Still(id));
         self.open.push(self.current);
         self.current = id;
     }
 
-    /// Reuses an already-painted record in exact paint order without re-running paint.
-    pub(crate) fn reuse_paint(&mut self, id: FrameRecordId) {
-        self.attach_paint_child(id);
+    pub(super) fn begin_scroll_band(
+        &mut self,
+        down: ScaledPixels,
+        top: ScaledPixels,
+        bottom: ScaledPixels,
+    ) {
+        let id = self.begin_prepaint();
+        self.end_record();
+        self.attach_paint_child(id, PaintChild::Scrolled(id, down, top, bottom));
+        self.open.push(self.current);
+        self.current = id;
     }
 
-    fn attach_paint_child(&mut self, id: FrameRecordId) {
+    pub(super) fn repaint_canvas(&mut self, id: FrameRecordId) {
+        self.open.push(self.current);
+        self.current = id;
+        let record = &mut self.records[id];
+        record.paint_operations.clear();
+        record.painted_lines = None;
+        self.painted_images.remove(&id);
+        self.cursor_styles.remove(&id);
+    }
+
+    /// Reuses an already-painted record in exact paint order without re-running paint.
+    pub(crate) fn reuse_paint(&mut self, id: FrameRecordId) {
+        self.attach_paint_child(id, PaintChild::Still(id));
+    }
+
+    fn attach_paint_child(&mut self, id: FrameRecordId, child: PaintChild) {
         if let Some(record) = self.records.get_mut(id) {
             record.painted = true;
         }
@@ -1399,7 +1428,7 @@ impl FrameRecords {
             {
                 layer.invalidate();
             }
-            parent.paint_operations.push_child(id);
+            parent.paint_operations.push_child(child);
         }
     }
 
@@ -1643,9 +1672,7 @@ impl FrameRecords {
 
     /// Records sprites into the current record and layer, which stay the same until it is dropped.
     #[inline]
-    pub(crate) fn record_sprites<S: GlyphSprite>(
-        &mut self,
-    ) -> SpriteRecorder<'_, S, FrameRecordId> {
+    pub(crate) fn record_sprites<S: GlyphSprite>(&mut self) -> SpriteRecorder<'_, S, PaintChild> {
         let current = self.current;
         let layer = self
             .open_layers
@@ -1810,8 +1837,13 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        scene.replay_operations(&record.paint_operations, &mut |scene, child| {
-            self.flatten_record(child, scene);
+        scene.replay_operations(&record.paint_operations, &mut |scene, child| match child {
+            PaintChild::Still(id) => self.flatten_record(id, scene),
+            PaintChild::Scrolled(id, down, top, bottom) => {
+                if let Some(record) = self.records.get(id) {
+                    scene.replay_scrolled(&record.paint_operations, down, top, bottom);
+                }
+            }
         });
     }
 

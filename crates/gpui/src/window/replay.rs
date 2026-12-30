@@ -1,5 +1,5 @@
 use crate::app::AccessRecording;
-use crate::window::frame_records::{FrameRecordId, FrameRecords};
+use crate::window::frame_records::{FrameRecordId, FrameRecords, PaintChild};
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, ElementId, EntityId, GlobalElementId,
     Pixels, SharedString, Size, TextStyle, Window, WindowAppearance,
@@ -353,6 +353,164 @@ impl Window {
     }
 }
 
+pub(super) struct RetainedCanvas {
+    view: EntityId,
+    record: FrameRecordId,
+    paint: fn(&mut Window, &mut App) -> bool,
+    font_generation: usize,
+    scale: f32,
+    viewport: Size<Pixels>,
+    child: Option<usize>,
+    pub(super) primitives: usize,
+}
+
+impl RetainedCanvas {
+    pub(super) fn can_repaint(&self, window: &Window, cx: &App) -> bool {
+        let frame = &window.rendered_frame;
+        let records = &frame.records;
+        !window.refreshing
+            && window.invalidator.inner.borrow().notified_views.as_slice() == [self.view]
+            && window.is_visible()
+            && window.scale_factor() == self.scale
+            && window.viewport_size() == self.viewport
+            && window.text_system().font_generation() == self.font_generation
+            && frame.scene.effect_environment == (self.scale, window.appearance)
+            && frame.window_active == window.active.get()
+            && frame.focus == window.focus
+            && frame.active_deferred_draws.is_empty()
+            && frame.scene.system_layers.is_empty()
+            && frame.scene.native_views.is_empty()
+            && window.prompt.is_none()
+            && window.tooltip_bounds.is_none()
+            && !cx.has_active_drag()
+            && !window.drag_drawn
+            && !window.is_a11y_active()
+            && records
+                .paint_child(records.root(), 0)
+                .is_some_and(|child| child.record == self.record)
+            && records.paint_child(records.root(), 1).is_none()
+            && records.is_reusable(self.record)
+    }
+}
+
+impl Window {
+    #[doc = "Reuse layout and event dispatch when the window's sole cached canvas is notified. The canvas must own all drawing. Return false before painting to request normal rendering."]
+    pub fn retain_canvas(&mut self, paint: fn(&mut Window, &mut App) -> bool) {
+        self.invalidator.debug_assert_paint();
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        if self.inspector.is_some() {
+            return;
+        }
+        if self.rendered_frame.records.depth() == 1
+            && self.rendered_frame.scene.len() == 0
+            && self.element_opacity == 1.
+            && !self.is_a11y_active()
+        {
+            self.canvas = Some(RetainedCanvas {
+                view: self.current_view(),
+                record: self.rendered_frame.records.current_id(),
+                paint,
+                font_generation: self.text_system().font_generation(),
+                scale: self.scale_factor(),
+                viewport: self.viewport_size(),
+                child: None,
+                primitives: 0,
+            });
+        }
+    }
+
+    #[doc = "Keep a cached child at its original position in the canvas paint order."]
+    pub fn replay_canvas_child(&mut self) {
+        self.invalidator.debug_assert_paint();
+        let child = self.next_canvas_child().unwrap();
+        self.rendered_frame
+            .records
+            .current()
+            .paint_operations
+            .push_child(PaintChild::Still(child));
+    }
+
+    fn next_canvas_child(&mut self) -> Option<FrameRecordId> {
+        let index = self.canvas.as_mut()?.child.as_mut()?;
+        let child = self.rendered_frame.records.current().paint_children[*index].record;
+        *index += 1;
+        Some(child)
+    }
+
+    #[doc = "Record a vertical strip of glyphs, images and solid quads once. Repaint it at a whole-device-pixel offset with the same children in the same order."]
+    pub fn paint_scroll_band(
+        &mut self,
+        viewport: Bounds<Pixels>,
+        extent: Bounds<Pixels>,
+        offset: Pixels,
+        paint: impl FnOnce(&mut Window),
+    ) -> bool {
+        if self
+            .canvas
+            .as_ref()
+            .is_none_or(|canvas| canvas.record != self.rendered_frame.records.current_id())
+        {
+            return false;
+        }
+        let mask = self
+            .cover_bounds(viewport)
+            .intersect(&self.snapped_content_mask.bounds);
+        let down = crate::ScaledPixels((offset.0 * self.scale_factor).round());
+        if let Some(child) = self.next_canvas_child() {
+            self.rendered_frame
+                .records
+                .current()
+                .paint_operations
+                .push_child(PaintChild::Scrolled(child, down, mask.top(), mask.bottom()));
+            return true;
+        }
+        self.rendered_frame
+            .records
+            .begin_scroll_band(down, mask.top(), mask.bottom());
+        self.content_mask_stack.push(ContentMask { bounds: extent });
+        let end = self.content_clip_end.replace(extent.bottom_right());
+        self.sync_snapped_content_mask();
+        paint(self);
+        self.content_mask_stack.pop();
+        self.content_clip_end = end;
+        self.sync_snapped_content_mask();
+        self.rendered_frame.records.end_record();
+        true
+    }
+
+    pub(super) fn repaint_canvas(&mut self, canvas: RetainedCanvas, cx: &mut App) -> bool {
+        self.invalidator.set_phase(super::DrawPhase::Paint);
+        self.rendered_frame.records.repaint_canvas(canvas.record);
+        let RetainedCanvas {
+            view,
+            record,
+            paint,
+            ..
+        } = canvas;
+        self.canvas = Some(RetainedCanvas {
+            child: Some(0),
+            ..canvas
+        });
+        let painted = self.with_rendered_view(view, |window| paint(window, cx));
+        self.rendered_frame.records.end_record();
+        if !painted {
+            self.canvas = None;
+            self.invalidator.set_phase(super::DrawPhase::None);
+            return false;
+        }
+        let scene = &mut self.rendered_frame.scene;
+        scene.clear();
+        scene.set_viewport(Bounds::new(
+            Default::default(),
+            self.viewport_size.scale(self.scale_factor),
+        ));
+        self.rendered_frame.records.flatten_record(record, scene);
+        crate::path::finish_frame();
+        self.canvas.as_mut().unwrap().child = None;
+        true
+    }
+}
+
 #[cfg(test)]
 mod a11y_reuse_tests;
 
@@ -409,4 +567,96 @@ fn cached_view_follows_client_inset(cx: &mut crate::TestAppContext) {
     assert_eq!(inset, Some(px(4.)));
     assert_eq!(draw(px(8.)), (initial + 1, Some(px(8.))));
     assert_eq!(draw(px(8.)), (initial + 1, Some(px(8.))));
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn moving_canvas_keeps_layout_and_dispatch_until_invalidated(cx: &mut crate::TestAppContext) {
+    use crate::{
+        AppContext, Context, Entity, IntoElement, ParentElement, Render, StyleRefinement, Styled,
+        canvas, div, fill, point, px, red, size,
+    };
+
+    struct Page;
+    struct Root(Entity<Page>, usize);
+    fn strip(window: &mut Window, offset: Pixels) {
+        let viewport = Bounds::new(point(px(0.), px(2.)), size(px(10.), px(4.)));
+        let extent = Bounds::new(point(px(0.), px(-3.)), size(px(10.), px(12.)));
+        assert!(
+            window.paint_scroll_band(viewport, extent, offset, |window| {
+                assert_eq!(offset, px(0.));
+                for y in [-2., 2., 6.] {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(1.), px(y)), size(px(4.), px(4.))),
+                        red(),
+                    ));
+                }
+            })
+        );
+    }
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.1 += 1;
+            div().size_full().child(
+                self.0
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            canvas(
+                |_, _, _| (),
+                |_, _, window, _| {
+                    window.retain_canvas(moved);
+                    strip(window, px(0.));
+                },
+            )
+            .size_full()
+        }
+    }
+    fn moved(window: &mut Window, _: &mut App) -> bool {
+        strip(window, px(1.));
+        true
+    }
+    let page = cx.new(|_| Page);
+    let (root, mut cx) = cx.add_window_view(|_, _| Root(page.clone(), 0));
+    let cx = &mut cx;
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked_with_frame();
+    let root_id = root.entity_id();
+    let initial = root.read_with(cx, |root, _| root.1);
+    let record = cx.update(|window, _| window.rendered_frame.records.root());
+    for _ in 0..3 {
+        cx.update(|_, cx| cx.notify(page.entity_id()));
+        cx.run_until_parked_with_frame();
+        assert_eq!(root.read_with(cx, |root, _| root.1), initial);
+        cx.update(|window, _| {
+            assert_eq!(window.rendered_frame.records.root(), record);
+            let quads = &window.rendered_frame.scene.quads;
+            assert_eq!(quads.len(), 2);
+            assert_eq!(quads[0].bounds.origin.y.0, -window.scale_factor());
+            assert_eq!(quads[1].bounds.origin.y.0, 3. * window.scale_factor());
+            for quad in quads {
+                assert_eq!(quad.content_mask.bounds.top().0, 2. * window.scale_factor());
+                assert_eq!(
+                    quad.content_mask.bounds.bottom().0,
+                    6. * window.scale_factor()
+                );
+            }
+        });
+    }
+    cx.update(|_, cx| {
+        cx.notify(page.entity_id());
+        cx.notify(root_id);
+    });
+    cx.run_until_parked_with_frame();
+    assert_eq!(root.read_with(cx, |root, _| root.1), initial + 1);
+    cx.update(|window, _| {
+        assert_eq!(
+            window.rendered_frame.scene.quads[0].bounds.origin.y.0,
+            2. * window.scale_factor()
+        );
+    });
 }
