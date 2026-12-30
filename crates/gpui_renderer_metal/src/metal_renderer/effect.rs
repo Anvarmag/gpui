@@ -721,6 +721,7 @@ impl Effects {
             return Ok(());
         }
         self.pool.begin_run();
+        self.release_dead_images();
         let mut result = Ok(());
         // Two effects can share a pixel at an edge even if their bounds don't meet.
         let pixels = |job: &Job<'_>| {
@@ -1369,9 +1370,6 @@ impl Effects {
                     {
                         self.stats.offscreen_render_encoders += 1;
                     }
-                    // Intermediate textures are already retained by `allocate`. Kept targets are
-                    // render attachments that `step.resources()` does not bind, so retain them here
-                    // for unretained command buffers.
                     if let Some(target_texture) = &owned_target {
                         self.keep(target_texture);
                     }
@@ -2498,11 +2496,9 @@ fn effect_render_encoder(
             alpha: 0.,
         });
     }
-    let encoder = command_buffer
-        .renderCommandEncoderWithDescriptor(descriptor)
-        .context("creating effect render encoder")?;
+    let encoder = command_buffer.renderCommandEncoderWithDescriptor(descriptor);
     attachment.setTexture(None);
-    Ok(encoder)
+    encoder.context("creating effect render encoder")
 }
 
 fn mip_view(texture: &Texture, mip: u32) -> Result<Texture> {
@@ -4416,8 +4412,6 @@ mod tests {
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
         let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
 
-        // 1. Multiple disjoint effects sharing the same `EffectImage` in one shared frame draw
-        // encoder must bind that image texture and sampler only once.
         let shared_image = test_effects::green_image();
         let mut shared_scene = Scene::default();
         for index in 0..4 {
@@ -4445,8 +4439,6 @@ mod tests {
             };
             shared_scene.insert_primitive(effect_primitive(effect));
         }
-        // First frame populates `green_image` (1 draw) plus the 4 shared frame draws (1 pipeline,
-        // 1 texture, 1 sampler bind total across all 4).
         renderer.effects.stats = EffectEncodeStats::default();
         let pixels = draw(&mut renderer, &mut shared_scene, &frame, |_| Ok(()))?;
         assert_eq!(renderer.effects.stats.texture_binds, 1);
@@ -4455,7 +4447,6 @@ mod tests {
         for index in 0..4 {
             assert_eq!(bgra(&pixels, index * 16 + 4, 4), [0, 255, 0, 255]);
         }
-        // Steady-state frame reuses cached `green_image`, so only 1 draw pipeline bind occurs.
         renderer.effects.stats = EffectEncodeStats::default();
         let pixels = draw(&mut renderer, &mut shared_scene, &frame, |_| Ok(()))?;
         assert_eq!(renderer.effects.stats.texture_binds, 1);
@@ -4465,8 +4456,6 @@ mod tests {
             assert_eq!(bgra(&pixels, index * 16 + 4, 4), [0, 255, 0, 255]);
         }
 
-        // 2. Consecutive non-clearing offscreen draws targeting the same `(texture, mip)` must
-        // share a single offscreen render command encoder and preserve both drawn regions.
         let full = Bounds {
             origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
             size: gpui::size(ScaledPixels(32.), ScaledPixels(32.)),
@@ -4524,12 +4513,9 @@ mod tests {
         renderer.effects.stats = EffectEncodeStats::default();
         let pixels = draw(&mut renderer, &mut offscreen_scene, &frame, |_| Ok(()))?;
         assert_eq!(renderer.effects.stats.offscreen_render_encoders, 1);
-        // Left half red (BGRA [0, 0, 255, 255]), right half blue (BGRA [255, 0, 0, 255]).
         assert_eq!(bgra(&pixels, 6, 16), [0, 0, 255, 255]);
         assert_eq!(bgra(&pixels, 24, 16), [255, 0, 0, 255]);
 
-        // 3. A subsequent clearing draw (`area: None`) to the same target must start a new
-        // offscreen render encoder rather than merging into the prior pass.
         let clearing_second = BackdropEffect {
             bounds: full,
             textures: vec![EffectTexture {
@@ -4577,6 +4563,23 @@ mod tests {
         assert_eq!(renderer.effects.stats.offscreen_render_encoders, 2);
         assert_eq!(bgra(&pixels, 6, 16), [0, 255, 0, 255]);
         assert_eq!(bgra(&pixels, 24, 16), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn encoding_scenes_releases_dropped_effect_images() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        for _ in 0..3 {
+            let mut scene = Scene::default();
+            scene.insert_primitive(effect_primitive(test_effects::image_over(
+                test_effects::green_image(),
+                AREA,
+                SIZE,
+            )));
+            draw(&mut renderer, &mut scene, &frame, |_| Ok(()))?;
+            assert_eq!(renderer.effects.images.len(), 1);
+        }
         Ok(())
     }
 }

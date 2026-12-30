@@ -623,10 +623,9 @@ fn fill(
     color.setTexture(Some(target));
     color.setLoadAction(MTLLoadAction::DontCare);
     color.setStoreAction(MTLStoreAction::Store);
-    let encoder = command_buffer
-        .renderCommandEncoderWithDescriptor(descriptor)
-        .context("creating blur encoder")?;
+    let encoder = command_buffer.renderCommandEncoderWithDescriptor(descriptor);
     color.setTexture(None);
+    let encoder = encoder.context("creating blur encoder")?;
     encoder.setRenderPipelineState(pipeline);
     // SAFETY: Metal copies the uniforms, which match the shader's two float4, and
     // retains the textures. The three vertices need no buffer.

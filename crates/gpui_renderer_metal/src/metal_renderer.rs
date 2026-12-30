@@ -2451,10 +2451,9 @@ fn new_command_encoder_for_texture(
         render_pass.bound_depth_texture = depth_ptr;
     }
 
-    let command_encoder = command_buffer
-        .renderCommandEncoderWithDescriptor(render_pass_descriptor)
-        .context("creating render command encoder")?;
+    let command_encoder = command_buffer.renderCommandEncoderWithDescriptor(render_pass_descriptor);
     color_attachment.setTexture(None);
+    let command_encoder = command_encoder.context("creating render command encoder")?;
     let width = i32::from(viewport_size.width);
     let height = i32::from(viewport_size.height);
     if width as usize != texture.width() || height as usize != texture.height() {
@@ -6320,8 +6319,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
 
         let mut scene = Scene::default();
 
-        // 1. Identity monochrome sprite clipped to the right half [8..16, 0..16], plus one fully
-        // clipped outside its mask.
         scene.insert_primitive(MonochromeSprite {
             order: 0,
             animation: gpui::SpriteAnimationId::NONE,
@@ -6357,7 +6354,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             transformation: TransformationMatrix::default(),
         });
 
-        // 2. Non-identity (translated) monochrome sprite clipped by content_mask.
         scene.insert_primitive(MonochromeSprite {
             order: 0,
             animation: gpui::SpriteAnimationId::NONE,
@@ -6379,7 +6375,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             },
         });
 
-        // 3. Borderless rounded quad, transparent borderless quad (culled), and bordered quad.
         scene.insert_primitive(gpui::Quad {
             bounds: Bounds::new(
                 point(ScaledPixels(48.), ScaledPixels(4.)),
@@ -6412,7 +6407,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             ..Default::default()
         });
 
-        // 4. Unblurred shadow (`blur_radius == 0.0` skips `prepare_blurred_rounded_rect`).
         let shadow_bounds = Bounds::new(
             point(ScaledPixels(4.), ScaledPixels(40.)),
             size(ScaledPixels(20.), ScaledPixels(20.)),
@@ -6431,8 +6425,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             pad: 0,
         });
 
-        // 5. Straight-edge polygon path with even-odd hole (exercises linear `a == 0` root fast
-        // path, `PATH_EVEN_ODD_FLAG` packed in `tile_id`, and skipped `paints[]` load for solid).
         let mut even_odd_builder =
             PathBuilder::fill().with_style(gpui::PathStyle::Fill(gpui::FillOptions {
                 fill_rule: gpui::FillRule::EvenOdd,
@@ -6468,25 +6460,18 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         let image = renderer.render_scene_to_image(&scene, viewport)?;
         let pixel = |x: usize, y: usize| image.pixels()[y * 96 + x];
 
-        // Identity clipped sprite: left half [0..8) untouched, right half [8..16) red.
         assert_eq!(pixel(4, 8), [0, 0, 0, 255]);
         assert_eq!(pixel(12, 8), [0, 0, 255, 255]);
-        // Fully clipped sprite drew nothing.
         assert_eq!(pixel(4, 24), [0, 0, 0, 255]);
         assert_eq!(pixel(44, 24), [0, 0, 0, 255]);
-        // Translated clipped sprite: [20..28) clipped out, [28..36) blue.
         assert_eq!(pixel(24, 8), [0, 0, 0, 255]);
         assert_eq!(pixel(32, 8), [255, 0, 0, 255]);
-        // Borderless rounded quad: interior CSS green (`#008000`), outer corner cut off to black.
         assert_eq!(pixel(58, 14), [0, 128, 0, 255]);
         assert_eq!(pixel(48, 4), [0, 0, 0, 255]);
-        // Bordered quad: border pixel red, interior blue.
         assert_eq!(pixel(73, 14), [0, 0, 255, 255]);
         assert_eq!(pixel(82, 14), [255, 0, 0, 255]);
-        // Unblurred shadow: interior white, outer corner cut off to black.
         assert_eq!(pixel(14, 50), [255, 255, 255, 255]);
         assert_eq!(pixel(4, 40), [0, 0, 0, 255]);
-        // Even-odd polygon path: ring pixel red, center hole black.
         assert_eq!(pixel(46, 64), [0, 0, 255, 255]);
         assert_eq!(pixel(64, 64), [0, 0, 0, 255]);
         Ok(())
@@ -6514,7 +6499,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             )?
             .expect("tile");
 
-        // Quadless frame exercises skipping `DepthScale`, `depth_test_state`, and viewport reset.
         let mut quadless = Scene::default();
         quadless.insert_primitive(MonochromeSprite {
             order: 0,
@@ -6533,7 +6517,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         assert_eq!(image.pixels()[16 * 32 + 16], [0, 128, 0, 255]);
         assert_eq!(image.pixels()[0], [0, 0, 0, 255]);
 
-        // Verify the cached descriptor does not hold onto temporary offscreen render targets.
         let weak_target = objc2::rc::autoreleasepool(|_| -> Result<_> {
             let target = renderer.new_scene_texture(viewport)?;
             let weak = objc2::rc::Weak::from_retained(&target);
@@ -6551,7 +6534,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             "cached render pass descriptor must not retain color targets"
         );
 
-        // Verify `release_buffers()` also detaches the depth texture from the cached descriptor.
         let weak_depth = objc2::rc::autoreleasepool(|_| -> Result<_> {
             let weak = objc2::rc::Weak::from_retained(&renderer.depth_textures[0]);
             renderer.release_buffers();
@@ -6591,7 +6573,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             bounds: Bounds::new(Point::default(), size(ScaledPixels(64.), ScaledPixels(32.))),
         };
         let mut scene = Scene::default();
-        // Two custom passes sharing identical pipeline/sampler/bounds + one using the full slice.
         for (x, shader, fragment, color) in [
             (0., prefix_shader, "fs_main", [1.0, 0.0, 0.0, 1.0]),
             (20., prefix_shader, "fs_main", [0.0, 1.0, 0.0, 1.0]),
@@ -6618,7 +6599,6 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         scene.finish();
         let image = renderer.render_scene_to_image(&scene, viewport)?;
         let pixel = |x: usize, y: usize| image.pixels()[y * 64 + x];
-        // Red (BGRA [0, 0, 255, 255]), Green ([0, 255, 0, 255]), Blue via swapped channels ([255, 0, 0, 255]).
         assert_eq!(pixel(8, 8), [0, 0, 255, 255]);
         assert_eq!(pixel(28, 8), [0, 255, 0, 255]);
         assert_eq!(pixel(48, 8), [255, 0, 0, 255]);

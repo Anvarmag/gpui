@@ -148,7 +148,6 @@ impl MetalAtlas {
         guard
     }
 
-    /// Reclaims tiles and spare textures from completed frames without pinning the current frame.
     pub(crate) fn reclaim_completed(&self) {
         let backend = &mut self.state.borrow_mut().backend;
         let oldest = backend.in_flight_frames.oldest();
@@ -2172,17 +2171,14 @@ mod tests {
         assert_eq!(frames.oldest(), Some(1));
         assert_eq!(frames.latest(), Some(4));
 
-        // Out-of-order completion of the newest frame updates `latest` without advancing `oldest`.
         frames.remove(4);
         assert_eq!(frames.oldest(), Some(1));
         assert_eq!(frames.latest(), Some(3));
 
-        // Middle completion keeps both bounds intact.
         frames.remove(2);
         assert_eq!(frames.oldest(), Some(1));
         assert_eq!(frames.latest(), Some(3));
 
-        // FIFO completion of the oldest frame advances `oldest`.
         frames.remove(1);
         assert_eq!(frames.oldest(), Some(3));
         assert_eq!(frames.latest(), Some(3));
@@ -2191,7 +2187,6 @@ mod tests {
         assert_eq!(frames.oldest(), None);
         assert_eq!(frames.latest(), None);
 
-        // `reclaim_completed` reclaims deferred deallocations once all frame guards drop.
         let atlas = create_atlas();
         let small = size(DevicePixels(16), DevicePixels(16));
         let k1 = make_image_key(701, 0);
