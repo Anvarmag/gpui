@@ -2394,6 +2394,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "x11rb",
  "xkbcommon",
+ "zbus 6.6.0",
  "zed-xim",
 ]
 

@@ -1262,6 +1262,7 @@ impl Interactivity {
     /// Bind the given callback on the hover start and end events of this element. Note that the boolean
     /// passed to the callback is true when the hover starts and false when it ends.
     /// Transitions caused by layout changes under a stationary mouse also invoke the callback.
+    /// Touch input doesn't hover elements.
     ///
     /// By default, keyboard input suppresses hover until the next mouse move or mouse down. Set
     /// [`HoverListenerMode::InputModalityIndependent`] with [`Self::hover_listener_mode`] to
@@ -2321,6 +2322,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Bind the given callback on the hover start and end events of this element. Note that the boolean
     /// passed to the callback is true when the hover starts and false when it ends.
     /// Transitions caused by layout changes under a stationary mouse also invoke the callback.
+    /// Touch input doesn't hover elements.
     ///
     /// By default, keyboard input suppresses hover until the next mouse move or mouse down. Set
     /// [`HoverListenerMode::InputModalityIndependent`] with [`Self::hover_listener_mode`] to
@@ -5501,7 +5503,7 @@ impl Interactivity {
                 {
                     !window.last_input_was_touch()
                         && !window.last_input_was_keyboard()
-                        && !window.pointer_left
+                        && !window.pointer_outside()
                         && element_state
                             .hover_state
                             .as_ref()
@@ -5518,7 +5520,7 @@ impl Interactivity {
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
                         && !window.last_input_was_keyboard()
-                        && !window.pointer_left
+                        && !window.pointer_outside()
                         && element_state
                             .hover_state
                             .as_ref()
@@ -8409,6 +8411,7 @@ mod tests {
 
         for from_platform in [false, true] {
             cx.simulate_mouse_move(start, None, Modifiers::none());
+            cx.run_frame();
             assert_eq!(painted(cx).len(), 1, "the source is hovered");
             if from_platform {
                 cx.simulate_event(FileDropEvent::Entered {
@@ -8547,7 +8550,8 @@ mod tests {
         let (row, mut cx) = cx.add_window_view(|_, _| Row { grouped: true });
         let cx = &mut cx;
         cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.debug_bounds("badge").unwrap().size.width, px(40.));
         row.update(cx, |row, cx| {
             row.grouped = false;
@@ -9287,6 +9291,7 @@ mod tests {
         let position = point(px(10.), px(10.));
 
         cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.run_frame();
         assert!(painted_red.get());
         assert_eq!(width.get(), px(30.));
 
@@ -9366,6 +9371,7 @@ mod tests {
         };
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(hover_styles(cx), (2, px(30.), px(30.)));
 
         cx.simulate_keystrokes("a");
@@ -9708,6 +9714,79 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false, true, false]);
+    }
+
+    #[gpui::test]
+    fn touch_gestures_do_not_leave_hover_listeners_hovered(cx: &mut TestAppContext) {
+        // Away from the origin, where the simulated mouse starts.
+        const ON_TARGET: Point<Pixels> = point(px(50.), px(10.));
+
+        fn check<V: Render>(
+            cx: &mut TestAppContext,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+            touch_path: &[Point<Pixels>],
+            view: V,
+        ) {
+            let window = AnyWindowHandle::from(cx.add_window(|_, _| view));
+            let started = touch_path
+                .first()
+                .map(|start| (TouchPhase::Started, *start));
+            let moved = touch_path.iter().skip(1).map(|to| (TouchPhase::Moved, *to));
+            let ended = touch_path.last().map(|end| (TouchPhase::Ended, *end));
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx);
+                for (phase, position) in started.into_iter().chain(moved).chain(ended) {
+                    window.dispatch_event(
+                        TouchEvent {
+                            id: TouchId(1),
+                            phase,
+                            position,
+                            predicted_position: None,
+                            force: None,
+                            timestamp: None,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                }
+                window.draw(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(*hover_transitions.borrow(), [] as [bool; 0]);
+
+            // Input from another device doesn't bring the touch back.
+            cx.simulate_keystrokes(window, "a");
+            cx.update_window(window, |_, window, cx| window.draw(cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(*hover_transitions.borrow(), [] as [bool; 0]);
+
+            // The mouse still hovers the element.
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_mouse_move(ON_TARGET, cx);
+            })
+            .unwrap();
+            assert_eq!(*hover_transitions.borrow(), [true]);
+        }
+
+        let tap: &[_] = &[ON_TARGET];
+        let pan: &[_] = &[ON_TARGET, point(px(50.), px(60.)), ON_TARGET];
+        for touch_path in [tap, pan] {
+            let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+            let view = HoverListenerLayoutTestView {
+                target_left: px(40.),
+                hover_transitions: hover_transitions.clone(),
+            };
+            check(cx, hover_transitions, touch_path, view);
+
+            let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+            let view = HoverListenerModeLayoutTestView {
+                target_left: px(40.),
+                hover_transitions: hover_transitions.clone(),
+            };
+            check(cx, hover_transitions, touch_path, view);
+        }
     }
 
     #[gpui::test]
@@ -14380,6 +14459,7 @@ mod tests {
         let position = point(px(45.), px(45.));
 
         cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(widths(), [30., 10.]);
 
         cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
@@ -14680,7 +14760,7 @@ mod tests {
         let platform = cx.platform_window();
         platform.simulate_frame_request(Default::default());
         cx.update(|window, _| {
-            assert!(!window.pointer_left);
+            assert!(!window.pointer_outside());
             assert!(!window.invalidator.is_dirty());
         });
         assert_eq!(painted.get(), (true, true));

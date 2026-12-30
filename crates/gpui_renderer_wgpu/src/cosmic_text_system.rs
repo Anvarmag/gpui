@@ -6599,13 +6599,25 @@ mod tests {
         Ok(())
     }
 
+    fn hebrew_fallback_family() -> &'static str {
+        PlatformFallback
+            .script_fallback(Script::Hebrew, "en-US")
+            .first()
+            .copied()
+            .unwrap_or_else(|| PlatformFallback.common_fallback()[0])
+    }
+
+    fn hebrew_fallback_font() -> Vec<u8> {
+        super::system_fallback_tests::with_family(NOTO_HEBREW, hebrew_fallback_family())
+    }
+
     #[test]
     fn system_fallback_faces_are_ranked_once() -> Result<()> {
         let mut system_db = cosmic_text::fontdb::Database::new();
         system_db.load_font_data(NOTO_DEVANAGARI.to_vec());
         system_db.load_font_data(TOFU.to_vec());
         for weight in [700, 300, 400, 400] {
-            system_db.load_font_data(with_weight(NOTO_HEBREW, weight)?);
+            system_db.load_font_data(with_weight(&hebrew_fallback_font(), weight)?);
         }
         let system = CosmicTextSystem::from_locale_and_system_db(
             "en-US".to_string(),
@@ -6618,7 +6630,7 @@ mod tests {
         for (letter, symbol) in [("\u{5d0}", "\u{2500}"), ("\u{5d1}", "\u{2502}")] {
             assert_eq!(
                 drawn_family(&system, letter, "IBM Plex Sans")?,
-                "Noto Sans Hebrew"
+                hebrew_fallback_family()
             );
             // No fallback family has this one.
             assert_eq!(
@@ -6638,18 +6650,13 @@ mod tests {
 
     #[test]
     fn system_fallback_faces_are_ranked_for_the_face_of_the_text() -> Result<()> {
-        // The weight, width or selection in the OS/2 table, its value in the font of the text and
-        // in the closer fallback, and the fallback for Hebrew. A Hebrew font is always preferred.
-        for (field, value, closer_value, hebrew) in [
-            (4, 700, 600, "Noto Sans Hebrew"),
-            (6, 3, 4, "Noto Sans Hebrew"),
-            (62, 1, 1, "Noto Sans Hebrew"),
-        ] {
+        let hebrew = hebrew_fallback_family();
+        for (field, value, closer_value) in [(4, 700, 600), (6, 3, 4), (62, 1, 1)] {
             let mut system_db = cosmic_text::fontdb::Database::new();
             let closer = rename_family(TOFU, "GpuiVisualTofu", "GpuiVisualSofa");
             system_db.load_font_data(TOFU.to_vec());
             system_db.load_font_data(with_os2_field(&closer, field, closer_value)?);
-            system_db.load_font_data(NOTO_HEBREW.to_vec());
+            system_db.load_font_data(hebrew_fallback_font());
             let system = CosmicTextSystem::from_locale_and_system_db(
                 "en-US".to_string(),
                 system_db,

@@ -234,7 +234,7 @@ impl App {
 
     pub(crate) fn prepaint_drag_preview(&mut self, window: &mut Window) -> Option<AnyElement> {
         let window_id = window.window_handle().window_id();
-        if window.pointer_left || self.drag.pointer_window.is_some_and(|id| id != window_id) {
+        if window.pointer_outside() || self.drag.pointer_window.is_some_and(|id| id != window_id) {
             return None;
         }
         let draws_preview = self.draws_drag_preview();
@@ -558,6 +558,7 @@ mod tests {
         }
 
         let cx = &mut cx.add_empty_window();
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Default::default());
         let pictured = |width| DragPicture {
             image: RenderImage::from_frames([ImageFrame::from_bgra(
                 1,

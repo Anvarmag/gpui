@@ -38,7 +38,7 @@ use crate::messages::{
 use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, get_window_long, logical_point};
 use crate::window::{
-    CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
+    CaptionButton, CaptionButtonPress, MouseArea, WindowsWindowInner, WindowsWindowState,
     is_window_presentable, request_foreground, start_external_drag,
 };
 use gpui::*;
@@ -214,9 +214,8 @@ impl WindowsWindowInner {
                 None
             }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
-                self.handle_mouse_leave_msg(handle, current_mouse_button())
-            }
+            WM_MOUSELEAVE => self.handle_mouse_leave_msg(handle, MouseArea::Client),
+            WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle, MouseArea::NonClient),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -544,7 +543,7 @@ impl WindowsWindowInner {
         self.state.pen_left_at.set(None);
 
         let was_hovered = self.state.hovered.get();
-        self.start_tracking_mouse(handle, TME_LEAVE);
+        self.start_tracking_mouse(handle, MouseArea::Client);
 
         let pressed_button = match MODIFIERKEYS_FLAGS(wparam.loword() as u32) {
             flags if flags.contains(MK_LBUTTON) => Some(MouseButton::Left),
@@ -581,7 +580,21 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(
+    fn handle_mouse_leave_msg(&self, handle: HWND, area: MouseArea) -> Option<isize> {
+        // Crossing between areas reports leaving the old one after the first move
+        // in the new one, which is tracked by then.
+        if self
+            .state
+            .mouse_tracking
+            .get()
+            .is_some_and(|tracked| tracked != area)
+        {
+            return Some(0);
+        }
+        self.end_mouse_tracking(handle, current_mouse_button())
+    }
+
+    fn end_mouse_tracking(
         &self,
         handle: HWND,
         pressed_button: Option<MouseButton>,
@@ -1912,7 +1925,7 @@ impl WindowsWindowInner {
 
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let was_hovered = self.state.hovered.get();
-        self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT);
+        self.start_tracking_mouse(handle, MouseArea::NonClient);
 
         let scale_factor = self.state.scale_factor.get();
 
@@ -2010,7 +2023,7 @@ impl WindowsWindowInner {
             for mouse_up in mouse_ups {
                 window.state.callbacks.input.with(|input| input(mouse_up));
             }
-            window.handle_mouse_leave_msg(handle, None);
+            window.end_mouse_tracking(handle, None);
         });
         self.state.pending_capture_cancel.replace(Some(cancel));
         None
@@ -2505,10 +2518,12 @@ impl WindowsWindowInner {
         }
     }
 
-    fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        // Windows tracks either the client area or the frame. The first move in the other one
-        // comes before the leave message for the last one, and it can be the only move there.
-        if self.state.mouse_tracking.replace(Some(flags)) != Some(flags) {
+    fn start_tracking_mouse(&self, handle: HWND, area: MouseArea) {
+        if self.state.mouse_tracking.replace(Some(area)) != Some(area) {
+            let flags = match area {
+                MouseArea::Client => TME_LEAVE,
+                MouseArea::NonClient => TME_LEAVE | TME_NONCLIENT,
+            };
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,

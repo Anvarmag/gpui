@@ -1348,6 +1348,7 @@ mod tests {
         let colors = |window: &mut Window, _: &mut crate::App| painted_colors_at(window, square);
 
         cx.simulate_mouse_move(row, None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(cx.update(colors), [crate::blue()]);
 
         cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::none());

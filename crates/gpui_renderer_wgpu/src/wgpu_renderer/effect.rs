@@ -342,6 +342,11 @@ impl Effects {
         }
     }
 
+    pub(super) fn disable(&mut self) {
+        self.supported = false;
+        self.warned_unsupported = true;
+    }
+
     /// Whether effects can be drawn over a frame with `usage`.
     pub(super) fn supports(&self, usage: wgpu::TextureUsages) -> bool {
         self.supported && usage.contains(wgpu::TextureUsages::COPY_SRC)

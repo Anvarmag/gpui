@@ -358,7 +358,7 @@ pub(crate) struct X11ClientState {
     /// What the renderer draws through. Mesa waits for the end of a frame in a thread of its own,
     /// which reads any other event of the connection as well, without waking the event loop.
     pub(crate) renderer_connection: Rc<XCBConnection>,
-    xkb_device_id: i32,
+    pub(crate) xkb_device_id: i32,
     client_side_decorations_supported: bool,
     /// The selection that a compositing manager owns while it runs.
     compositor_selection: Option<xproto::Atom>,
@@ -2462,8 +2462,8 @@ impl X11Client {
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
-                // Another program can change the keymap again while it is read. Keep the last one
-                // then, the next change sends its own event.
+                // Reading fails if another program changes the keymap at the same time. Keep the old
+                // one until the event for that change arrives.
                 state.xkb = read_xkb_state(
                     &state.xkb_context,
                     &state.xcb_connection,

@@ -652,6 +652,25 @@ fn font_smoothing_allowed_by_user() -> bool {
     })
 }
 
+/// Whether a font reports every trait that `FontKitFont::properties` unwraps as a number.
+fn has_numeric_traits(traits: &CTFontTraits) -> bool {
+    // SAFETY: These are immutable string constants Core Text exports.
+    let required = unsafe {
+        [
+            kCTFontSymbolicTrait,
+            kCTFontWidthTrait,
+            kCTFontWeightTrait,
+            kCTFontSlantTrait,
+        ]
+    };
+    required.into_iter().all(|key| {
+        // `CFDictionary::get` panics when the key is missing.
+        traits
+            .find(key)
+            .is_some_and(|value| value.instance_of::<CFNumber>())
+    })
+}
+
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let mut handles = Vec::new();
@@ -719,7 +738,7 @@ impl AppleTextSystemState {
             }
 
             // font.properties() expects all four traits to be present and numeric.
-            if !has_required_font_traits(&native_font.all_traits()) {
+            if !has_numeric_traits(&native_font.all_traits()) {
                 log::error!(
                     "Failed to read traits for font {full_name:?} (PostScript name {postscript_name:?})"
                 );
@@ -2550,23 +2569,6 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     svg: ColorSvgSupport::NotDrawn,
 };
 
-fn has_required_font_traits(traits: &CTFontTraits) -> bool {
-    // SAFETY: Core Text exports these keys as immutable string constants.
-    let keys = unsafe {
-        [
-            kCTFontSymbolicTrait,
-            kCTFontWidthTrait,
-            kCTFontWeightTrait,
-            kCTFontSlantTrait,
-        ]
-    };
-    keys.into_iter().all(|key| {
-        traits
-            .find(key)
-            .is_some_and(|value| value.downcast::<CFNumber>().is_some())
-    })
-}
-
 /// Core Text tells only whether a font has color glyphs, not which ones, so the tables are read
 /// directly.
 fn font_face_info(font: &FontKitFont) -> FontFaceInfo {
@@ -3192,13 +3194,22 @@ mod optical_size_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        CFNumber, CFString, CTFontTraits, MAX_GLYPH_DIM, MAX_SHAPED_RUN_TEXT, MAX_SIZED_FONTS,
-        checked_raster_bounds, has_required_font_traits, join_clusters, kCTFontSlantTrait,
-        kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait, may_join_another,
+        CTFontTraits, MAX_GLYPH_DIM, MAX_SHAPED_RUN_TEXT, MAX_SIZED_FONTS, checked_raster_bounds,
+        has_numeric_traits, join_clusters, may_join_another,
     };
     use crate::AppleTextSystem;
-    use core_foundation::base::TCFType;
-    use core_text::font::CTFontNameSpecifier;
+    use core_foundation::{
+        base::{CFType, TCFType},
+        dictionary::CFDictionary,
+        number::CFNumber,
+        string::CFString,
+    };
+    use core_text::{
+        font::CTFontNameSpecifier,
+        font_descriptor::{
+            kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
+        },
+    };
     use gpui::{
         DevicePixels, FontFallbacks, FontId, FontRun, FontWeight, GlyphId, LineLayout,
         PlatformTextSystem, RenderGlyphParams, ShapedGlyph, font, point, px,
@@ -3219,11 +3230,40 @@ mod tests {
         }
         .map(|key| (key, CFNumber::from(0).as_CFType()));
 
-        let valid = |pairs: &[_]| has_required_font_traits(&CTFontTraits::from_CFType_pairs(pairs));
+        let valid = |pairs: &[_]| has_numeric_traits(&CTFontTraits::from_CFType_pairs(pairs));
         assert!(!valid(&pairs[..3]));
         assert!(valid(&pairs));
         pairs[3].1 = CFString::new("invalid").as_CFType();
         assert!(!valid(&pairs));
+    }
+
+    #[test]
+    fn test_fonts_with_missing_or_malformed_traits_are_rejected() {
+        // SAFETY: These are immutable string constants Core Text exports.
+        let keys = unsafe {
+            [
+                kCTFontSymbolicTrait,
+                kCTFontWidthTrait,
+                kCTFontWeightTrait,
+                kCTFontSlantTrait,
+            ]
+            .map(|key| CFString::wrap_under_get_rule(key))
+        };
+        let traits = keys.map(|key| (key, CFNumber::from(0).into_CFType()));
+        let accepts = |traits: &[(CFString, CFType)]| {
+            has_numeric_traits(&CFDictionary::from_CFType_pairs(traits))
+        };
+        assert!(accepts(&traits));
+
+        for index in 0..traits.len() {
+            let mut missing = traits.to_vec();
+            missing.remove(index);
+            assert!(!accepts(&missing));
+
+            let mut malformed = traits.clone();
+            malformed[index].1 = CFString::new("0").into_CFType();
+            assert!(!accepts(&malformed));
+        }
     }
 
     #[test]

@@ -1174,7 +1174,10 @@ impl SurfaceRenderer {
         let surface_format = SurfaceFormats::of(&surface_config).view;
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
-        let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
+        let mut core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
+        if cfg!(target_os = "linux") && core.adapter_info.device_type == wgpu::DeviceType::Cpu {
+            core.effects.disable();
+        }
 
         Ok(Self {
             context: gpu_context,

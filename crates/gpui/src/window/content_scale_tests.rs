@@ -99,13 +99,16 @@ fn window_controls_are_found_in_the_pixels_of_scaled_content(cx: &mut TestAppCon
 
     let cx = open_scaled(cx, TitleBar);
     let platform_window = cx.platform_window();
+    platform_window.place_pointer(scaled(300., 200.));
     for (position, expected) in [
         (scaled(30., 30.), Some(WindowControlArea::Close)),
         (scaled(190., 30.), Some(WindowControlArea::Drag)),
         (scaled(210., 30.), None),
     ] {
-        platform_window.place_pointer(position);
-        assert_eq!(platform_window.simulate_window_control_hit_test(), expected);
+        assert_eq!(
+            platform_window.simulate_window_control_hit_test(position),
+            expected
+        );
     }
 }
 

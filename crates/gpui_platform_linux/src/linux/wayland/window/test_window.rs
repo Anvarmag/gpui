@@ -48,6 +48,7 @@ impl WaylandWindow {
             surface,
             title: String::new(),
             app_id: None,
+            icon: None,
             appearance: WindowAppearance::Light,
             kde_blur: None,
             background_effects: None,

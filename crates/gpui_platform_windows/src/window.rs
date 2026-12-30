@@ -274,7 +274,7 @@ struct WindowsWindowState {
     pen_left_at: Cell<Option<Point<Pixels>>>,
     hovered: Cell<bool>,
     nc_button_pressed: Cell<bool>,
-    mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
+    mouse_tracking: Cell<Option<MouseArea>>,
     direct_manipulation: DirectManipulationHandler,
 
     renderer: RefCell<GraphicsRenderer>,
@@ -2417,6 +2417,13 @@ fn drop_files_global(paths: &FileDragPaths) -> Result<Owned<HGLOBAL>> {
         }
     }
     files.into_global()
+}
+
+/// The part of a window whose pointer moves and leaves Windows reports separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MouseArea {
+    Client,
+    NonClient,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6462,6 +6469,41 @@ pub(crate) mod tests {
             "a popup got {:?}",
             hits[1]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn caption_hit_test_uses_the_requested_client_point() -> anyhow::Result<()> {
+        use gpui::WindowControlArea;
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{SendMessageW, WM_NCHITTEST},
+        };
+
+        let (hit, observed, expected) = with_custom_title_bar(|window, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let observed = Rc::new(Cell::new(None));
+            inner.state.callbacks.hit_test_window_control.set(Box::new({
+                let observed = observed.clone();
+                move |position| {
+                    observed.set(Some(position));
+                    Some(WindowControlArea::Close)
+                }
+            }));
+            let mut screen = POINT { x: 64, y: 48 };
+            let expected = crate::util::logical_point(64., 48., window.scale_factor());
+            // SAFETY: The HWND belongs to this thread and screen is writable.
+            let hit = unsafe {
+                ClientToScreen(hwnd, &mut screen).ok().unwrap();
+                let point = LPARAM((screen.x as u16 as u32 | (screen.y as u32) << 16) as isize);
+                SendMessageW(hwnd, WM_NCHITTEST, None, Some(point)).0
+            };
+            (hit, observed.get(), expected)
+        })?;
+        assert_eq!(hit, HTCLOSE as isize);
+        assert_eq!(observed, Some(expected));
         Ok(())
     }
 

@@ -27,7 +27,7 @@ fn with_field(data: &[u8], table: &[u8; 4], offset: usize, value: u16) -> Vec<u8
 }
 
 /// `data` with `family` as the name of its family, and as its PostScript name without spaces.
-fn with_family(data: &[u8], family: &str) -> Vec<u8> {
+pub(super) fn with_family(data: &[u8], family: &str) -> Vec<u8> {
     let utf16 = |name: &str| {
         let bytes = name.encode_utf16().flat_map(u16::to_be_bytes);
         bytes.collect::<Vec<_>>()
@@ -73,22 +73,22 @@ fn families_at<const N: usize>(
 
 #[test]
 fn han_characters_use_the_font_of_the_locale() -> Result<()> {
-    for (locale, region) in [
-        ("ja-JP", "JP"),
-        ("ja", "JP"),
-        ("ko-KR", "KR"),
-        ("zh-TW", "TC"),
-        ("zh-Hant-TW", "TC"),
-        ("zh-HK", "HK"),
-        ("zh-Hant-MO", "HK"),
-        ("zh-CN", "SC"),
-        ("zh-Hans-HK", "SC"),
-        ("en-US", "SC"),
+    for (locale, canonical) in [
+        ("ja-JP", "ja"),
+        ("ja", "ja"),
+        ("ko-KR", "ko"),
+        ("zh-TW", "zh-TW"),
+        ("zh-Hant-TW", "zh-TW"),
+        ("zh-HK", "zh-HK"),
+        ("zh-Hant-MO", "zh-HK"),
+        ("zh-CN", "zh-CN"),
+        ("zh-Hans-HK", "zh-CN"),
+        ("en-US", "zh-CN"),
     ] {
         let mut system_db = Database::new();
-        for region in ["SC", "JP", "KR", "TC", "HK"] {
-            let family = format!("Noto Sans CJK {region}");
-            system_db.load_font_data(with_family(TOFU, &family));
+        let han_family = |language| PlatformFallback.script_fallback(Script::Han, language)[0];
+        for language in ["zh-CN", "ja", "ko", "zh-TW", "zh-HK"] {
+            system_db.load_font_data(with_family(TOFU, han_family(language)));
         }
         let text_system = CosmicTextSystem::from_locale_and_system_db(
             locale.to_owned(),
@@ -97,7 +97,7 @@ fn han_characters_use_the_font_of_the_locale() -> Result<()> {
         );
         text_system.add_fonts(vec![Cow::Borrowed(PLEX)])?;
         let [family] = families_at(&text_system, "\u{76f4}", &font("IBM Plex Sans"), [0]);
-        assert_eq!(family, format!("Noto Sans CJK {region}"), "{locale}");
+        assert_eq!(family, han_family(canonical), "{locale}");
     }
     Ok(())
 }
@@ -109,13 +109,17 @@ fn semibold_text_keeps_the_fallback_families_of_regular_text() -> Result<()> {
     const DEVANAGARI: &[u8] =
         include_bytes!("../../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
     let font_of = |data, family, weight| with_field(&with_family(data, family), b"OS/2", 4, weight);
+    let chinese = PlatformFallback.script_fallback(Script::Han, "zh-CN")[0];
+    let common = PlatformFallback.common_fallback();
+    let symbols = common[0];
+    let emoji = common.iter().find(|name| name.contains("Emoji")).unwrap();
     let fonts = [
-        font_of(TOFU, "Noto Sans CJK SC", 400),
-        font_of(TOFU, "Noto Sans CJK SC", 700),
+        font_of(TOFU, chinese, 400),
+        font_of(TOFU, chinese, 700),
         font_of(TOFU, "Noto Serif CJK SC", 600),
         // Has the symbol U+0964, as the emoji font does.
-        font_of(DEVANAGARI, "DejaVu Sans", 400),
-        font_of(TOFU, "Noto Color Emoji", 400),
+        font_of(DEVANAGARI, symbols, 400),
+        font_of(TOFU, emoji, 400),
     ];
     let mut system_db = Database::new();
     for font in &fonts {
@@ -138,8 +142,7 @@ fn semibold_text_keeps_the_fallback_families_of_regular_text() -> Result<()> {
                 &font,
                 [0, 2, 5, 9],
             );
-            let chinese = "Noto Sans CJK SC";
-            let expected = ["IBM Plex Sans", chinese, chinese, "DejaVu Sans"];
+            let expected = ["IBM Plex Sans", chinese, chinese, symbols];
             assert_eq!(families, expected, "{weight:?}");
         }
     }

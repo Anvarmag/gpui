@@ -10,6 +10,7 @@ mod hover_readers;
 mod image_atlas;
 mod native_view;
 mod painted_lines;
+mod pointer;
 mod prompts;
 #[cfg(test)]
 mod redraw_tests;
@@ -121,6 +122,7 @@ use frame_records::{
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 use native_view::NativeViewState;
+use pointer::Pointer;
 use tab_stop::TabStopMap;
 
 use self::a11y::A11y;
@@ -712,7 +714,7 @@ impl HitboxId {
     }
 
     fn hit_test(self, window: &Window) -> bool {
-        if window.pointer_left {
+        if window.pointer_outside() {
             return false;
         }
         let hit_test = &window.mouse_hit_test;
@@ -2615,12 +2617,10 @@ pub struct Window {
     /// The axis that the scroll event being dispatched is limited to, because an element with
     /// `restrict_scroll_to_axis` scrolled along it.
     pub(crate) locked_scroll_axis: Option<crate::Axis>,
-    mouse_position: Point<Pixels>,
+    pointer: Pointer,
     mouse_hit_test: HitTest,
     /// What a scroll event hits while its gesture stays in the pane where it started.
     scroll_hit_test: Option<HitTest>,
-    /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
-    pub(crate) pointer_left: bool,
     /// Поколения кнопок, нажатие которых окно получило и ещё не получило отпускания.
     pressed_buttons: FxHashMap<MouseButton, u64>,
     button_press_sequence: u64,
@@ -3194,7 +3194,6 @@ impl Window {
 
         let display_id = platform_window.display().map(|display| display.id());
         let sprite_atlas = platform_window.sprite_atlas();
-        let mouse_position = platform_window.mouse_position();
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
         let content_size = platform_window.content_size();
@@ -3209,6 +3208,14 @@ impl Window {
         #[cfg(feature = "profiler")]
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
+        let mouse_position = platform_window.mouse_position();
+        let pointer = if hovered.get() {
+            Pointer::Inside(mouse_position)
+        } else {
+            Pointer::Outside {
+                last_position: mouse_position,
+            }
+        };
         let needs_present = Rc::new(Cell::new(false));
         let frame_released = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
@@ -3757,6 +3764,11 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.hovered.set(active);
+                        if active {
+                            window.pointer.move_to(
+                                window.platform_window.mouse_position() / window.content_scale,
+                            );
+                        }
                         window.refresh_pointer_presence(cx);
                         window.reset_cursor_style(cx);
                     })
@@ -3791,6 +3803,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _cx| {
                         let areas = &window.rendered_frame.window_control_hitboxes;
+                        if areas.is_empty() {
+                            return None;
+                        }
                         // Hit hitboxes are ordered front to back, so a button wins over the
                         // drag area behind it. Those past the hover count are hit for scrolling
                         // only.
@@ -3928,10 +3943,9 @@ impl Window {
             default_prevented: true,
             scroll_gesture: None,
             locked_scroll_axis: None,
-            mouse_position,
+            pointer,
             mouse_hit_test: HitTest::default(),
             scroll_hit_test: None,
-            pointer_left: false,
             pressed_buttons: FxHashMap::default(),
             button_press_sequence: 0,
             mouse_press_generation: 0,
@@ -4109,7 +4123,7 @@ impl Window {
             "is_fullscreen": platform_window.is_fullscreen(),
             "is_maximized": platform_window.is_maximized(),
             "mouse_position": {
-                "cached": self.mouse_position,
+                "cached": self.pointer.last_position(),
                 "platform": platform_window.mouse_position(),
             },
             "modifiers": {
@@ -4607,7 +4621,7 @@ impl Window {
         let (scale_factor, viewport_size, mode) =
             (self.scale_factor, self.viewport_size, self.mode);
         self.update_bounds(cx);
-        let hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        let hit_test = self.pointer_hit_test();
         if self.shows_position.get()
             || self.scale_factor != scale_factor
             || self.viewport_size != viewport_size
@@ -4634,7 +4648,8 @@ impl Window {
         self.mode = WindowMode::of(&*self.platform_window);
         self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_display(self);
-        self.mouse_position = self.platform_window.mouse_position() / self.content_scale;
+        self.pointer
+            .sync_position(self.platform_window.mouse_position() / self.content_scale);
     }
 
     fn notify_bounds_observers(&mut self, cx: &mut App) {
@@ -5562,7 +5577,28 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
-        self.mouse_position
+        self.pointer.last_position()
+    }
+
+    pub(crate) fn pointer_outside(&self) -> bool {
+        self.pointer.position().is_none()
+    }
+
+    fn update_pointer_hit_test(&mut self) {
+        if let Some(position) = self.pointer.position() {
+            self.rendered_frame
+                .hit_test_into(position, &mut self.mouse_hit_test);
+        } else {
+            self.mouse_hit_test = HitTest::default();
+        }
+    }
+
+    /// The hitboxes under the pointer in the rendered frame.
+    fn pointer_hit_test(&self) -> HitTest {
+        self.pointer
+            .position()
+            .map(|position| self.rendered_frame.hit_test(position))
+            .unwrap_or_default()
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -5941,8 +5977,7 @@ impl Window {
                 .records
                 .reconcile_native_view_hitboxes(&kept)
             {
-                self.rendered_frame
-                    .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
+                self.update_pointer_hit_test();
             }
         }
 
@@ -6275,8 +6310,7 @@ impl Window {
         self.prepaint_deferred_draws(tooltip_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.rendered_frame
-            .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
+        self.update_pointer_hit_test();
 
         self.hand_over_capture();
         // Now actually paint the elements.
@@ -9349,7 +9383,7 @@ impl Window {
         cx: &mut App,
     ) -> PlatformInput {
         cx.activate(true);
-        self.mouse_position = position;
+        self.pointer.move_to(position);
         cx.abandon_undelivered_drag();
         let is_free = !cx.has_active_drag();
         if is_free {
@@ -9442,6 +9476,7 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        let was_outside = self.pointer_outside();
         // macOS also reports an exit after a drop, when the pointer is still in the window.
         let file_drag_left =
             matches!(event, PlatformInput::FileDrop(FileDropEvent::Exited)) && cx.has_active_drag();
@@ -9458,7 +9493,7 @@ impl Window {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
-                self.mouse_position = mouse_move.position;
+                self.pointer.move_to(mouse_move.position);
                 self.modifiers = mouse_move.modifiers;
                 // The window missed the release, for example because the window manager took over the
                 // pointer to move the window. Drawing drops the presses of buttons that are up.
@@ -9469,7 +9504,7 @@ impl Window {
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
-                self.mouse_position = mouse_down.position;
+                self.pointer.move_to(mouse_down.position);
                 self.modifiers = mouse_down.modifiers;
                 // Новое нажатие заменяет предыдущее, даже если его отпускание не дошло.
                 self.button_press_sequence = self.button_press_sequence.wrapping_add(1);
@@ -9483,12 +9518,12 @@ impl Window {
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
-                self.mouse_position = mouse_up.position;
+                self.pointer.move_to(mouse_up.position);
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
             }
             PlatformInput::MousePressure(pressure) => {
-                self.mouse_position = pressure.position;
+                self.pointer.move_to(pressure.position);
                 self.modifiers = pressure.modifiers;
                 PlatformInput::MousePressure(pressure)
             }
@@ -9505,12 +9540,12 @@ impl Window {
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
             PlatformInput::Scroll(scroll_wheel) => {
-                self.mouse_position = scroll_wheel.position;
+                self.pointer.move_to(scroll_wheel.position);
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
             }
             PlatformInput::Pinch(pinch) => {
-                self.mouse_position = pinch.position;
+                self.pointer.move_to(pinch.position);
                 self.modifiers = pinch.modifiers;
                 PlatformInput::Pinch(pinch)
             }
@@ -9518,7 +9553,7 @@ impl Window {
             // to internal drag and drop events.
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     cx.enter_platform_file_drag(self.handle.window_id(), position, paths);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
@@ -9527,7 +9562,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::ContentEntered { position, kinds } => {
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     let content = ExternalContent { kinds, item: None };
                     cx.enter_undelivered_drag(self.handle.window_id(), position, content);
                     PlatformInput::MouseMove(MouseMoveEvent {
@@ -9537,7 +9572,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::PromiseEntered { position, paths } => {
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     cx.enter_undelivered_drag(self.handle.window_id(), position, paths);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
@@ -9546,7 +9581,7 @@ impl Window {
                     })
                 }
                 FileDropEvent::Pending { position } => {
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position,
                         pressed_button: Some(MouseButton::Left),
@@ -9555,7 +9590,7 @@ impl Window {
                 }
                 FileDropEvent::Submit { position } => {
                     cx.activate(true);
-                    self.mouse_position = position;
+                    self.pointer.move_to(position);
                     PlatformInput::MouseUp(MouseUpEvent {
                         button: MouseButton::Left,
                         position,
@@ -9577,6 +9612,9 @@ impl Window {
                     self.drop_delivered(position, paths, cx)
                 }
                 FileDropEvent::Exited => {
+                    if file_drag_left {
+                        self.pointer.move_to(self.pointer.last_position());
+                    }
                     cx.exit_platform_file_drag(self.handle.window_id());
                     self.refresh();
                     PlatformInput::FileDrop(FileDropEvent::Exited)
@@ -9588,22 +9626,23 @@ impl Window {
                 }
             },
             PlatformInput::LongPress(long_press) => {
-                self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
-                    long_press.start_position
-                } else {
-                    long_press.position
-                };
+                self.pointer
+                    .move_to(if long_press.phase == crate::TouchPhase::Started {
+                        long_press.start_position
+                    } else {
+                        long_press.position
+                    });
                 if long_press.phase == crate::TouchPhase::Started {
                     self.finish_long_press();
                 }
                 PlatformInput::LongPress(long_press)
             }
             PlatformInput::TouchDrag(touch_drag) => {
-                self.mouse_position = touch_drag.start_position;
+                self.pointer.move_to(touch_drag.start_position);
                 PlatformInput::TouchDrag(touch_drag)
             }
             PlatformInput::BackGesture(back) => {
-                self.mouse_position = back.start_position;
+                self.pointer.move_to(back.start_position);
                 PlatformInput::BackGesture(back)
             }
             PlatformInput::Touch(_) | PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
@@ -9630,6 +9669,9 @@ impl Window {
         if matches!(&event, PlatformInput::MouseUp(_)) {
             self.mouse_press_generation = self.mouse_press_generation.wrapping_add(1);
         }
+        if was_outside && !self.pointer_outside() {
+            self.refresh_pointer_presence(cx);
+        }
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -9638,8 +9680,11 @@ impl Window {
             self.dispatch_touch_event(touch_event, cx);
         }
         // Runs after the listeners, which check whether they were hovered.
-        if file_drag_left {
-            self.pointer_left = true;
+        if (file_drag_left || matches!(event, PlatformInput::MouseExited(_)))
+            && self.pointer.leave()
+        {
+            self.mouse_hit_test = HitTest::default();
+            self.refresh_pointer_presence(cx);
         }
 
         // A release of a button that was never pressed is a held button's release under another
@@ -9801,13 +9846,13 @@ impl Window {
                     self.scrolled_bounds = None;
                 }
                 scroll_wheel.modifiers = self.modifiers;
-                self.mouse_position = scroll_wheel.position;
+                self.pointer.move_to(scroll_wheel.position);
                 cx.propagate();
                 self.default_prevented = false;
                 self.dispatch_mouse_event(&scroll_wheel, cx);
             }
             RecognizedTouchGesture::Tap { mut down, mut up } => {
-                self.mouse_position = up.position;
+                self.pointer.move_to(up.position);
                 down.modifiers = self.modifiers;
                 up.modifiers = self.modifiers;
                 cx.propagate();
@@ -9819,7 +9864,7 @@ impl Window {
                 self.default_prevented |= press_prevented;
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
-                self.mouse_position = touch_drag.start_position;
+                self.pointer.move_to(touch_drag.start_position);
                 cx.propagate();
                 self.default_prevented = false;
                 let started = touch_drag.phase == crate::TouchPhase::Started;
@@ -9830,11 +9875,12 @@ impl Window {
                 }
             }
             RecognizedTouchGesture::LongPress(long_press) => {
-                self.mouse_position = if long_press.phase == crate::TouchPhase::Started {
-                    long_press.start_position
-                } else {
-                    long_press.position
-                };
+                self.pointer
+                    .move_to(if long_press.phase == crate::TouchPhase::Started {
+                        long_press.start_position
+                    } else {
+                        long_press.position
+                    });
                 cx.propagate();
                 self.default_prevented = false;
                 let started = long_press.phase == crate::TouchPhase::Started;
@@ -9858,13 +9904,17 @@ impl Window {
                 start_position,
                 event: mut pinch,
             } => {
-                self.mouse_position = start_position;
+                self.pointer.move_to(start_position);
                 pinch.modifiers = self.modifiers;
                 cx.propagate();
                 self.default_prevented = false;
                 self.dispatch_mouse_event(&pinch, cx);
             }
         }
+        // A touch doesn't hover, so its position must not be hit-tested once the
+        // gesture's listeners have run.
+        self.pointer.leave();
+        self.mouse_hit_test = HitTest::default();
     }
 
     fn schedule_long_press_timer(&mut self, cx: &mut App) {
@@ -9957,22 +10007,7 @@ impl Window {
             cx.propagate();
         }
 
-        self.rendered_frame
-            .hit_test_into(self.mouse_position(), &mut self.mouse_hit_test);
-        // Завершение переноса не означает, что указатель вернулся в окно.
-        // Для Exited обработчикам ещё нужна последняя позиция над элементом.
-        let drag_ended = matches!(
-            event.downcast_ref::<FileDropEvent>(),
-            Some(FileDropEvent::Ended)
-        );
-        if !drag_ended && mem::take(&mut self.pointer_left) {
-            // Elements under the pointer notice a move themselves, but no other event.
-            if event.is::<MouseMoveEvent>() {
-                self.refresh_pointer_presence(cx);
-            } else {
-                self.refresh();
-            }
-        }
+        self.update_pointer_hit_test();
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -10046,12 +10081,6 @@ impl Window {
             })
         {
             self.refresh();
-        }
-
-        // Runs after the listeners, which check whether they were hovered.
-        if event.is::<crate::MouseExitEvent>() {
-            self.pointer_left = true;
-            self.refresh_pointer_presence(cx);
         }
 
         // Auto-release pointer capture on mouse up
@@ -11391,17 +11420,15 @@ impl Window {
                         click_count: 1,
                     });
                     // Only the synthetic click needs mouse hit testing and unmodified input.
-                    let pointer_position = self.mouse_position;
-                    let pointer_left = self.pointer_left;
+                    let pointer = self.pointer;
                     let input_modality = self.last_input_modality;
                     let modifiers = self.modifiers;
                     self.dispatch_event(mouse_down, cx);
                     self.dispatch_event(mouse_up, cx);
-                    self.mouse_position = pointer_position;
-                    self.pointer_left = pointer_left;
+                    self.pointer = pointer;
                     self.last_input_modality = input_modality;
                     self.modifiers = modifiers;
-                    self.mouse_hit_test = self.rendered_frame.hit_test(pointer_position);
+                    self.update_pointer_hit_test();
                     self.reset_cursor_style(cx);
                 }
             }
@@ -11867,8 +11894,7 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.rendered_frame
-            .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
+        self.update_pointer_hit_test();
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
@@ -20904,7 +20930,7 @@ mod tests {
         ] {
             platform_window.place_pointer(position);
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.simulate_window_control_hit_test(position),
                 Some(expected)
             );
         }
@@ -20966,7 +20992,7 @@ mod tests {
                 modifiers: Default::default(),
             }));
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.simulate_window_control_hit_test(position),
                 expected,
                 "at {position:?}"
             );
@@ -21016,7 +21042,7 @@ mod tests {
             modifiers: Default::default(),
         }));
         assert_eq!(
-            platform_window.simulate_window_control_hit_test(),
+            platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
             Some(WindowControlArea::Close),
             "the initial paint registers the close button"
         );
@@ -21024,6 +21050,11 @@ mod tests {
         cx.run_frame();
         let initial_renders = button.read_with(cx, |button, _| button.renders);
 
+        // Windows can query a different point before delivering a mouse move.
+        assert_eq!(
+            platform_window.simulate_window_control_hit_test(point(px(64.), px(64.))),
+            None,
+        );
         // Redraw the root without invalidating the cached button. Repeat to
         // check that the hitbox is available to the following frame too.
         for _ in 0..2 {
@@ -21040,7 +21071,7 @@ mod tests {
             })
             .expect("redraw the window");
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
                 Some(WindowControlArea::Close),
                 "reusing the paint preserves the close button"
             );
@@ -23387,6 +23418,7 @@ mod inspector_tests {
 
         let position = point(px(5.), px(5.));
         cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.run_frame();
         assert!(highlighted(cx), "hovering highlights the element");
 
         cx.simulate_click(position, Modifiers::default());

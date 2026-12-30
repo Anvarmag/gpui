@@ -219,6 +219,18 @@ fn isolated_display_answers_resize_requests_after_the_frame() {
     assert_eq!(at_frame.get(), None);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a private display"]
+fn isolated_display_software_wgpu_has_no_backdrop_effects() {
+    let display = Display::connect();
+    display.require(RendererKind::Wgpu);
+    let (window, _) = display.open_window(1);
+    if window.gpu_specs().unwrap().is_software_emulated {
+        assert!(!window.supports_backdrop_effects());
+    }
+}
+
 // Drivers take much longer to make a swapchain than to draw a frame, and each new size of the window
 // that they draw into needs one.
 #[test]

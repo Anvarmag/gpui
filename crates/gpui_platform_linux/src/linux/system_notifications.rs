@@ -19,8 +19,8 @@ use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
     SystemNotificationResponse, SystemNotificationResponses, Task,
 };
-use oo7::zbus::{self, Connection, MatchRule, Message, MessageStream, Variant, fdo, message};
 use parking_lot::Mutex;
+use zbus::{Connection, MatchRule, Message, MessageStream, Variant, fdo, message};
 
 /// The bus name of the notification server, and the name of its interface.
 const SERVER: &str = "org.freedesktop.Notifications";
@@ -1061,7 +1061,7 @@ mod tests {
         }
     }
 
-    #[zbus::interface(name = "org.freedesktop.Notifications", crate = "oo7::zbus")]
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
     impl Server {
         fn get_capabilities(&self) -> Vec<String> {
             Vec::new()

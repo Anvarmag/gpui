@@ -46,14 +46,15 @@ fn isolated_display_input_and_clipboard() {
         // Take cursors from the X server's font, in case no cursor theme is installed.
         super::change_environment("XCURSOR_THEME", Some("core"));
     }
-    run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
+    let platform = Rc::new(LinuxPlatform::new(WindowingModes::all()));
+    run_app(platform.clone(), move |cx| {
         Box::pin(async move {
             // All checks together take more than 30 seconds on a busy computer.
             let timeout = cx.background_executor().timer(Duration::from_secs(120));
             let exercise = async {
                 #[cfg(feature = "x11")]
                 check_rapid_key_taps(cx).await;
-                exercise_display(cx).await;
+                exercise_display(&platform, cx).await;
             };
             futures::select! {
                 _ = exercise.fuse() => {},
@@ -448,7 +449,11 @@ fn isolated_display_single_clipboard_buffer() {
     }
 }
 
-async fn exercise_display(cx: &mut AsyncApp) {
+#[cfg_attr(
+    not(feature = "x11"),
+    allow(unused_variables, reason = "only an X11 check uses the platform")
+)]
+async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     // Neither --ignored nor the window manager opt-in authorizes global input.
     let compositor = cx.update(|cx| cx.compositor_name());
     let display = match compositor {
@@ -526,6 +531,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_desktop_settings(handle, cx).await;
         #[cfg(feature = "x11")]
+        check_pixels(cx).await;
+        #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]
         check_monitors(cx).await;
@@ -548,6 +555,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_pointer_grab(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_pointer_in_moved_window(cx).await;
+        #[cfg(feature = "x11")]
+        check_unreadable_keymap(platform, handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
         #[cfg(feature = "x11")]
         check_arrow_cursor(cx).await;
@@ -602,6 +611,49 @@ fn needless_libraries() -> BTreeSet<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(feature = "x11")]
+struct Solid;
+
+#[cfg(feature = "x11")]
+impl Render for Solid {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        window.request_animation_frame();
+        div().size_full().bg(gpui::white())
+    }
+}
+
+// Presenting can succeed although the server rejects every frame, so read the window back.
+#[cfg(feature = "x11")]
+async fn check_pixels(cx: &mut AsyncApp) {
+    use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let handle = open_window(cx, point(px(440.), px(40.)), |_| Solid).await;
+    let id = x11_window(handle, cx).parse().unwrap();
+    loop {
+        let image = connection
+            .get_image(ImageFormat::Z_PIXMAP, id, 100, 100, 1, 1, !0)
+            .unwrap()
+            .reply()
+            .unwrap();
+        if image.data[..3] == [0xff; 3] {
+            break;
+        }
+        let (send, next_frame) = oneshot::channel();
+        handle
+            .update(cx, |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+            })
+            .unwrap();
+        next_frame.await.unwrap();
+    }
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 #[cfg(feature = "x11")]
@@ -1924,6 +1976,7 @@ async fn check_pointer_grab(
     xdotool(&["mouseup", "1"]).await;
     press_keys(handle, &["F8"], cx).await;
     assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
     assert_eq!(hovered(cx), [true, false]);
 
     other
@@ -1979,6 +2032,36 @@ async fn check_pointer_in_moved_window(cx: &mut AsyncApp) {
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
+}
+
+// Reading the keymap takes several requests, and it fails if another program changes the keymap in
+// between. A keyboard that doesn't exist can't be read either.
+#[cfg(feature = "x11")]
+async fn check_unreadable_keymap(
+    platform: &LinuxPlatform,
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    let replace_keyboard = |id| {
+        let connection = platform.connection.borrow();
+        let super::DisplayConnection::X11(connection) = &*connection else {
+            panic!("expected an X11 connection");
+        };
+        std::mem::replace(&mut (**connection).0.borrow_mut().xkb_device_id, id)
+    };
+    let keyboard = replace_keyboard(127);
+    // Loads the keymap of the display again, which notifies GPUI.
+    let status = Command::new("setxkbmap")
+        .args(["-layout", "us", "-variant", "intl"])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
+    replace_keyboard(keyboard);
 }
 
 struct CountRenders(Rc<Cell<usize>>);

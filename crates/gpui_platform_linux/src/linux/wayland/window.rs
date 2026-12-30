@@ -4,11 +4,12 @@ use std::{
     mem,
     ptr::NonNull,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use calloop::ping::Ping;
-use gpui_util::collections::FxHashMap;
+use gpui_util::{ResultExt as _, collections::FxHashMap};
 
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
@@ -33,7 +34,9 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use super::cpu_surface::WaylandCpuSurface;
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{
+    display::WaylandDisplay, serial::SerialKind, toplevel_icon::set_toplevel_icon,
+};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, RenderOutcome, Renderer, RendererContext,
     TitlebarDoubleClick, WaylandClientStatePtr, get_window, usable_extent, usable_scale,
@@ -139,6 +142,7 @@ pub(super) struct WaylandWindowState {
     pub(super) surface: wl_surface::WlSurface,
     title: String,
     app_id: Option<String>,
+    icon: Option<Arc<gpui::BgraImage>>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
@@ -359,6 +363,7 @@ impl WaylandSurfaceState {
             params.kind.clone(),
             title.map(|title| title.as_ref()),
             params.app_id.as_deref(),
+            params.icon.as_deref(),
             parent.as_ref(),
             params.window_min_size,
             target_output,
@@ -387,6 +392,7 @@ impl WaylandXdgSurfaceState {
         kind: WindowKind,
         title: Option<&str>,
         app_id: Option<&str>,
+        icon: Option<&gpui::BgraImage>,
         parent: Option<&WaylandWindowStatePtr>,
         window_min_size: Option<Size<Pixels>>,
         target_output: Option<wl_output::WlOutput>,
@@ -404,6 +410,9 @@ impl WaylandXdgSurfaceState {
         }
         if let Some(app_id) = app_id {
             toplevel.set_app_id(wayland_string(app_id));
+        }
+        if let Some((manager, icon)) = globals.toplevel_icon_manager.as_ref().zip(icon) {
+            set_toplevel_icon(globals, manager, &toplevel, icon).warn_on_err();
         }
 
         if kind == WindowKind::Floating || kind == WindowKind::Dialog {
@@ -853,6 +862,7 @@ impl WaylandWindowState {
             surface,
             title: title.to_string(),
             app_id: options.app_id,
+            icon: options.icon,
             kde_blur: None,
             background_effects: None,
             viewport,
@@ -1822,6 +1832,7 @@ impl WaylandWindowStatePtr {
                 kind,
                 Some(&state.title),
                 state.app_id.as_deref(),
+                state.icon.as_deref(),
                 state.parent.as_ref(),
                 min_size,
                 target_output,
