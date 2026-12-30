@@ -2018,6 +2018,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "bench-support"))]
+    fn initial_gpu_timing_waits_for_an_effect_and_only_samples_once() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let enabled = renderer
+            .core
+            .resources
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY);
+        let clock = &renderer.core.initial_effect_frame;
+        assert!(clock.request().is_none());
+        let mut plain = Scene::default();
+        plain.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        plain.finish();
+        renderer.render_scene_to_image(&plain, size())?;
+        assert!(renderer.core.initial_effect_frame.request().is_none());
+        let image = renderer.render_scene_to_image(&scene(gpui::red(), 64.), size())?;
+        assert_eq!(pixel(&image, 16, 32), CYAN);
+        renderer.render_scene_to_image(&plain, size())?;
+        let time = renderer.core.initial_effect_frame.request();
+        assert_eq!(time.is_some(), enabled);
+        renderer.render_scene_to_image(&scene(gpui::blue(), 64.), size())?;
+        assert_eq!(renderer.core.initial_effect_frame.request(), time);
+        Ok(())
+    }
+
+    #[test]
     fn offscreen_draws_require_render_attachments() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let area = [0., 0., 64., 64.];

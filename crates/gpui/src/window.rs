@@ -11187,6 +11187,11 @@ impl Window {
         self.platform_window.gpu_specs()
     }
 
+    #[doc = "Requests a single GPU timing sample on the next frame with backdrop effects. A completed sample stays available for the life of the renderer."]
+    pub fn initial_effect_frame_time(&self) -> Option<std::time::Duration> {
+        self.platform_window.initial_effect_frame_time()
+    }
+
     /// Whether this window draws what is painted with [`Self::paint_backdrop_effect`]. Paint something else if it
     /// doesn't. Ask when painting: the answer can change when the renderer recovers from a lost device, and with
     /// Direct3D also when the effects' shaders are compiled, after which the window is drawn again.

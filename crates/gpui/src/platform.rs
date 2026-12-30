@@ -1791,6 +1791,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
+    #[doc = "Requests the GPU duration of the first frame with backdrop effects. Returns None until measured or if unsupported."]
+    fn initial_effect_frame_time(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Whether the window's renderer draws [`crate::BackdropEffect`]s. If that changes, the window has to be drawn
     /// again with [`RequestFrameOptions::force_render`].
     fn supports_backdrop_effects(&self) -> bool;

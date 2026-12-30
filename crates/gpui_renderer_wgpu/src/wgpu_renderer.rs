@@ -753,6 +753,7 @@ use kept_frame::{KeptFrame, PresentRegions, uncovered};
 struct WgpuRendererCore {
     custom: custom::Cache,
     effects: effect::Effects,
+    initial_effect_frame: EffectTiming,
     resources: WgpuResources,
     atlas: Rc<WgpuAtlas>,
     gamma_offset: u64,
@@ -2229,6 +2230,10 @@ impl SurfaceRenderer {
         })
     }
 
+    pub fn initial_effect_frame_time(&self) -> Option<std::time::Duration> {
+        self.core()?.initial_effect_frame.request()
+    }
+
     pub fn max_texture_size(&self) -> u32 {
         self.max_texture_size
     }
@@ -2570,6 +2575,7 @@ impl WgpuRendererCore {
 
         Self {
             custom: Default::default(),
+            initial_effect_frame: EffectTiming::default(),
             effects: effect::Effects::new(
                 &context.adapter,
                 &device,
@@ -2885,7 +2891,7 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
         copy_to: Option<&wgpu::Texture>,
-        mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         let depth_format = scene_depth_format(scene, depth_scale);
@@ -2996,7 +3002,24 @@ impl WgpuRendererCore {
             effects_on,
             needs_snapshot.then_some((frame_texture, size)),
         );
+        if let Some(sample) = self.initial_effect_frame.pending.take() {
+            self.initial_effect_frame.finish(
+                &self.resources.device,
+                &self.resources.queue,
+                &mut encoder,
+                sample,
+            );
+        }
         if !scissors.is_empty() {
+            let mut sample = if effects_on && queries.is_none() {
+                self.initial_effect_frame.begin(&self.resources.device)
+            } else {
+                None
+            };
+            let mut timer = match sample.as_mut() {
+                Some(sample) => Some(sample as &mut (dyn FrameQueries + 'static)),
+                None => queries,
+            };
             self.encode_scene(
                 &mut encoder,
                 scene,
@@ -3009,8 +3032,11 @@ impl WgpuRendererCore {
                 clear_color,
                 effects_on,
                 &scissors,
-                &mut queries,
+                &mut timer,
             )?;
+            if let Some(sample) = sample {
+                self.initial_effect_frame.pending = Some(sample);
+            }
         }
         if damage.is_none() {
             self.effects.release_unused();
@@ -5342,6 +5368,104 @@ trait FrameQueries {
 
     /// Called right before each of the frame's render passes ends.
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
+}
+
+#[derive(Default)]
+struct EffectTiming {
+    requested: std::cell::Cell<bool>,
+    pending: Option<EffectSample>,
+    result: Option<Arc<std::sync::OnceLock<std::time::Duration>>>,
+}
+
+impl EffectTiming {
+    fn request(&self) -> Option<std::time::Duration> {
+        if let Some(result) = &self.result {
+            result.get().copied()
+        } else {
+            self.requested.set(true);
+            None
+        }
+    }
+
+    fn begin(&self, device: &wgpu::Device) -> Option<EffectSample> {
+        if !self.requested.get() || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let set = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("effect_frame"),
+            ty: wgpu::QueryType::Timestamp,
+            count: EffectSample::CAPACITY,
+        });
+        Some(EffectSample { set, count: 0 })
+    }
+
+    fn finish(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        sample: EffectSample,
+    ) {
+        self.requested.set(false);
+        let result = self.result.insert(Arc::default()).clone();
+        if sample.count < 4 || sample.count > EffectSample::CAPACITY {
+            return;
+        }
+        let size = u64::from(sample.count) * 8;
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("effect_frame"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let resolved = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+        let readback = buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        encoder.resolve_query_set(&sample.set, 0..sample.count, &resolved, 0);
+        encoder.copy_buffer_to_buffer(&resolved, 0, &readback, 0, size);
+        let period = f64::from(queue.get_timestamp_period());
+        let mapped = readback.clone();
+        encoder.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |status| {
+            if status.is_ok() {
+                let Ok(data) = mapped.slice(..).get_mapped_range() else {
+                    return;
+                };
+                let mut ticks = data
+                    .chunks_exact(8)
+                    .map(|bytes| u64::from_ne_bytes(bytes.try_into().unwrap()));
+                if let (Some(first), Some(last)) = (ticks.next(), ticks.next_back()) {
+                    let ns = (last.saturating_sub(first) as f64 * period) as u64;
+                    if ns > 0 {
+                        let _ = result.set(std::time::Duration::from_nanos(ns));
+                    }
+                }
+            }
+        });
+    }
+}
+
+struct EffectSample {
+    set: wgpu::QuerySet,
+    count: u32,
+}
+
+impl EffectSample {
+    const CAPACITY: u32 = 32;
+}
+
+impl FrameQueries for EffectSample {
+    fn timestamp_writes(&mut self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        self.count += 2;
+        (self.count <= Self::CAPACITY).then_some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.set,
+            beginning_of_pass_write_index: Some(self.count - 2),
+            end_of_pass_write_index: Some(self.count - 1),
+        })
+    }
+
+    fn pass_began(&mut self, _: &mut wgpu::RenderPass<'_>) {}
+    fn pass_ending(&mut self, _: &mut wgpu::RenderPass<'_>) {}
 }
 
 fn surface_usage(
