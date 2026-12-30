@@ -1,6 +1,6 @@
 #![cfg(all(feature = "test-support", not(target_family = "wasm")))]
 
-use gpui::{ForegroundExecutor, ThreadedDispatcher};
+use gpui::ThreadedDispatcher;
 use std::{
     cell::OnceCell,
     sync::{
@@ -17,14 +17,15 @@ fn threads_of_finished_blocking_tasks_exit() {
     }
 
     let dispatcher = Arc::new(ThreadedDispatcher::new());
-    let background = ForegroundExecutor::new(dispatcher.clone()).background_executor();
+    let session = dispatcher.foreground_session();
+    let background = session.executor().background_executor().clone();
     let (sender, exited) = channel();
     background
         .spawn_blocking(move || {
             DROPPED_AT_THREAD_EXIT.with(|cell| cell.set(sender).unwrap());
         })
         .detach();
-    dispatcher.run_until_idle();
+    dispatcher.run_until_idle(&session);
 
     assert_eq!(
         exited.recv_timeout(Duration::from_secs(20)),

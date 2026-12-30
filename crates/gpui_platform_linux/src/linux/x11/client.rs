@@ -164,7 +164,6 @@ enum RefreshState {
 }
 
 #[derive(Debug)]
-#[non_exhaustive]
 enum EventHandlerError {
     XCBConnectionError(ConnectionError),
     XIMClientError(xim::ClientError),

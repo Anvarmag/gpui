@@ -1,6 +1,6 @@
 use crate::CanvasFontFallback;
 use crate::clipboard_image::{ClipboardImageType, read_preferred_image};
-use crate::dispatcher::WebDispatcher;
+use crate::dispatcher::{WebDispatcher, WebForegroundSession};
 use crate::display::WebDisplay;
 use crate::event_translation::css_cursor;
 use crate::events::EventListenerHandle;
@@ -34,6 +34,7 @@ use wasm_bindgen::prelude::*;
 pub struct WebPlatform {
     browser_window: web_sys::Window,
     platform_info: gpui::PlatformInfo,
+    _foreground_session: WebForegroundSession,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
@@ -165,7 +166,8 @@ impl WebPlatform {
             browser_window.clone(),
             allow_multi_threading,
         ));
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let foreground_session = dispatcher.foreground_session();
+        let foreground_executor = foreground_session.executor().clone();
         let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
@@ -185,6 +187,7 @@ impl WebPlatform {
         Self {
             browser_window,
             platform_info,
+            _foreground_session: foreground_session,
             foreground_executor,
             text_system,
             active_window: Rc::new(RefCell::new(None)),

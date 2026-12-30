@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use gpui_scheduler::Instant;
+use gpui::Instant;
 use smallvec::{SmallVec, smallvec};
 use windows::Win32::{
     Foundation::{HWND, RECT},

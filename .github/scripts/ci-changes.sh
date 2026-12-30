@@ -73,7 +73,7 @@ classify() {
 
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
         crates/gpui_platform_ios/*) backend=ios ;;
-        .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh) ;;
+        .github/workflows/daily.yml | .github/scripts/ios-simulator-smoke.sh | .github/scripts/random-seed-tests.sh) ;;
 
         # The visual tests run in visual.yml instead of on pull requests, but
         # Clippy still checks the crate on every host.
@@ -107,7 +107,7 @@ classify() {
         .agents/* | .claude/*) ;;
 
         # Only `style` reads these, and it always runs.
-        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos) ;;
+        rustfmt.toml | .config/typos.toml | .gitignore | script/check-todos | script/check-non-exhaustive) ;;
         clippy.toml) natives; test_workspace=true ;;
 
         # Scripts that CI runs request the jobs that run them. Any other

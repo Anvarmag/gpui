@@ -8862,6 +8862,51 @@ mod tests {
         assert_eq!(painted_red(), [false, false, true]);
     }
 
+    struct HoverWithoutIdTestView {
+        render_count: Rc<Cell<usize>>,
+    }
+
+    impl Render for HoverWithoutIdTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.render_count.set(self.render_count.get() + 1);
+            div()
+                .size_full()
+                .child(div().size(px(40.)).hover(|style| style.bg(crate::red())))
+        }
+    }
+
+    #[gpui::test]
+    fn hover_style_without_an_id_repaints_only_on_transitions(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+        let (_, mut cx) = cx.add_window_view({
+            let render_count = render_count.clone();
+            |_, _| HoverWithoutIdTestView { render_count }
+        });
+        let mut paints_hover_at = |x: f32| {
+            cx.simulate_mouse_move(point(px(x), px(10.)), None, Modifiers::none());
+            cx.run_frame();
+            cx.update(|window, _| {
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == crate::red().into())
+            })
+        };
+
+        // The first move also changes the input modality, which redraws the window.
+        assert!(!paints_hover_at(100.));
+        let initial_render_count = render_count.get();
+
+        assert!(paints_hover_at(10.));
+        assert_eq!(render_count.get(), initial_render_count + 1);
+
+        assert!(paints_hover_at(20.));
+        assert_eq!(render_count.get(), initial_render_count + 1);
+
+        assert!(!paints_hover_at(100.));
+        assert_eq!(render_count.get(), initial_render_count + 2);
+    }
+
     struct HoverListenerLayoutTestView {
         target_left: Pixels,
         hover_transitions: Rc<RefCell<Vec<bool>>>,

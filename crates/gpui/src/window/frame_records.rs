@@ -291,6 +291,9 @@ pub(crate) struct FrameRecord {
     pub(crate) paint_children: Vec<Child>,
     /// The lines of text of a view that is painted again. A refresh of the window has none.
     pub(super) painted_lines: Option<Box<PaintedLines>>,
+    /// The record this one was last prepainted or reused in. For a deferred draw, the record that
+    /// deferred it, since that is what brings it back on reuse.
+    parent: FrameRecordId,
     last_used_frame: u64,
     painted: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
@@ -544,6 +547,14 @@ impl RootRecordRetention {
     }
 }
 
+/// What a record held before a transaction reused it, restored on rollback.
+struct ReusedRecord {
+    id: FrameRecordId,
+    parent: FrameRecordId,
+    last_used_frame: u64,
+    painted: bool,
+}
+
 /// Snapshot of the current record's prepaint progress for [`super::Window::transact`] rollback.
 pub(crate) struct FrameRecordsCheckpoint {
     record: FrameRecordId,
@@ -575,7 +586,7 @@ pub(crate) struct FrameRecords {
     frame_generation: u64,
     tx_depth: u32,
     allocated_in_tx: Vec<FrameRecordId>,
-    reused_in_tx: Vec<(FrameRecordId, u64, bool)>,
+    reused_in_tx: Vec<ReusedRecord>,
     touched_states_in_tx: Vec<(ElementStateId, FrameRecordId)>,
     sweep_stack: Vec<(FrameRecordId, bool)>,
     frame_peak_allocated_in_tx: usize,
@@ -745,6 +756,22 @@ impl FrameRecords {
 
     pub(crate) fn get(&self, id: FrameRecordId) -> Option<&FrameRecord> {
         self.records.get(id)
+    }
+
+    /// Whether `id` is part of the frame being drawn, by itself or inside a reused record. Reuse
+    /// marks only the outermost record, so this looks through the parents.
+    pub(crate) fn is_used_this_frame(&self, id: FrameRecordId) -> bool {
+        let mut current = self.records.get(id);
+        while let Some(record) = current {
+            if record.last_used_frame == self.frame_generation {
+                return true;
+            }
+            if !record.painted {
+                return false;
+            }
+            current = self.records.get(record.parent);
+        }
+        false
     }
 
     pub(crate) fn is_reusable(&self, id: FrameRecordId) -> bool {
@@ -967,6 +994,7 @@ impl FrameRecords {
             });
         }
         let mut root_record = self.root_pool.take().unwrap_or_default();
+        root_record.parent = FrameRecordId::default();
         root_record.last_used_frame = self.frame_generation;
         root_record.painted = false;
         root_record.has_outer_groups = false;
@@ -1231,8 +1259,9 @@ impl FrameRecords {
         self.recycle(record, is_root, usage);
     }
 
-    fn allocate(&mut self) -> FrameRecordId {
+    fn allocate(&mut self, parent: FrameRecordId) -> FrameRecordId {
         let mut record = self.record_pool.pop().unwrap_or_default();
+        record.parent = parent;
         record.last_used_frame = self.frame_generation;
         record.painted = false;
         record.has_outer_groups = false;
@@ -1254,7 +1283,7 @@ impl FrameRecords {
     /// Allocates a new child record attached to the current record and makes it active
     /// until [`Self::end_record`].
     pub(crate) fn begin_prepaint(&mut self) -> FrameRecordId {
-        let id = self.allocate();
+        let id = self.allocate(self.current);
         self.attach_prepaint_child(id);
         self.open.push(self.current);
         self.current = id;
@@ -1263,8 +1292,12 @@ impl FrameRecords {
 
     /// Allocates a standalone record (not yet attached to `current.prepaint_children`)
     /// for deferred draws, which are attached in priority order once all rounds finish.
-    pub(crate) fn begin_standalone_prepaint(&mut self) -> FrameRecordId {
-        let id = self.allocate();
+    /// `deferred_in` is the record that deferred the draw.
+    pub(crate) fn begin_standalone_prepaint(
+        &mut self,
+        deferred_in: FrameRecordId,
+    ) -> FrameRecordId {
+        let id = self.allocate(deferred_in);
         self.open.push(self.current);
         self.current = id;
         id
@@ -1280,7 +1313,32 @@ impl FrameRecords {
     /// for this frame.
     pub(crate) fn reuse_prepaint(&mut self, id: FrameRecordId) {
         self.mark_used(id);
+        self.take_from_parent(id);
         self.attach_prepaint_child(id);
+    }
+
+    /// Moves `id` into the current record. The records it was in can no longer be reused, or `id`
+    /// would be in the frame twice.
+    fn take_from_parent(&mut self, id: FrameRecordId) {
+        let Some(record) = self.records.get_mut(id) else {
+            return;
+        };
+        let mut ancestor = mem::replace(&mut record.parent, self.current);
+        while let Some(record) = self.records.get_mut(ancestor)
+            && record.painted
+            && record.last_used_frame != self.frame_generation
+        {
+            if self.tx_depth > 0 {
+                self.reused_in_tx.push(ReusedRecord {
+                    id: ancestor,
+                    parent: record.parent,
+                    last_used_frame: record.last_used_frame,
+                    painted: record.painted,
+                });
+            }
+            record.painted = false;
+            ancestor = record.parent;
+        }
     }
 
     /// Marks a standalone record (such as a reused deferred draw) live for this frame
@@ -1290,7 +1348,12 @@ impl FrameRecords {
             let prev = record.last_used_frame;
             if prev != self.frame_generation {
                 if self.tx_depth > 0 {
-                    self.reused_in_tx.push((id, prev, record.painted));
+                    self.reused_in_tx.push(ReusedRecord {
+                        id,
+                        parent: record.parent,
+                        last_used_frame: prev,
+                        painted: record.painted,
+                    });
                 }
                 record.last_used_frame = self.frame_generation;
                 record.painted = false;
@@ -1441,6 +1504,7 @@ impl FrameRecords {
                 prepaint_children,
                 paint_children,
                 painted_lines,
+                parent: _,
                 last_used_frame: _,
                 painted,
                 has_outer_groups,
@@ -1698,15 +1762,20 @@ impl FrameRecords {
             }
         }
 
-        // Restore `last_used_frame` and `painted` on any cached records reused during the
+        // Restore `parent`, `last_used_frame` and `painted` on any cached records reused during the
         // aborted attempt so they remain intact for a retry, and get swept at end-of-frame
         // if never re-attached.
-        for (reused_id, prev_gen, prev_painted) in
-            self.reused_in_tx.drain(checkpoint.reused_in_tx..).rev()
+        for ReusedRecord {
+            id,
+            parent,
+            last_used_frame,
+            painted,
+        } in self.reused_in_tx.drain(checkpoint.reused_in_tx..).rev()
         {
-            if let Some(record) = self.records.get_mut(reused_id) {
-                record.last_used_frame = prev_gen;
-                record.painted = prev_painted;
+            if let Some(record) = self.records.get_mut(id) {
+                record.parent = parent;
+                record.last_used_frame = last_used_frame;
+                record.painted = painted;
             }
         }
 
@@ -2291,11 +2360,15 @@ mod tests {
     fn rollback_preserves_reused_child_inside_newly_allocated_parent() {
         let mut records = FrameRecords::default();
 
-        // Frame 1: root -> reused_child (painted so it is reusable).
+        // Frame 1: root -> old_parent -> reused_child.
         let prev_root = records.begin_frame();
+        let old_parent = records.begin_prepaint();
         let reused_child = records.begin_prepaint();
         records.end_record();
+        records.end_record();
+        records.begin_paint(old_parent);
         records.begin_paint(reused_child);
+        records.end_record();
         records.end_record();
         let mut freed = FreedRecords::default();
         records.finish_frame(prev_root, &mut freed);
@@ -2308,10 +2381,12 @@ mod tests {
         let new_mid = records.begin_prepaint();
         records.reuse_prepaint(reused_child);
         records.end_record();
+        assert!(!records.is_reusable(old_parent));
 
         let _rolled_back = records.rollback_checkpoint(checkpoint);
         assert!(records.get(new_mid).is_none());
         assert!(records.is_reusable(reused_child));
+        assert!(records.is_reusable(old_parent));
 
         // Re-attaching `reused_child` on the retry keeps it alive and reusable past `finish_frame`.
         records.reuse_prepaint(reused_child);

@@ -61,8 +61,7 @@ use dispatch2::{
     _dispatch_source_type_data_replace, DispatchObject, DispatchQueue, DispatchRetained,
     DispatchSource,
 };
-use gpui::{FrameRequestSource, PlatformFrameSignal};
-use gpui_scheduler::Instant;
+use gpui::{FrameRequestSource, Instant, PlatformFrameSignal};
 use gpui_util::ResultExt;
 use std::{
     collections::{BTreeMap, btree_map},

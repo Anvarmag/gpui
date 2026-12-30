@@ -236,7 +236,7 @@ mod tests {
 
     fn runnable(action: impl FnOnce() + Send + 'static) -> RunnableVariant {
         let (runnable, task) = gpui_scheduler::RunnableBuilder::new()
-            .metadata(RunnableMeta::new_with_callers_location())
+            .metadata(RunnableMeta::here())
             .spawn(move |_| async move { action() }, |_| {});
         task.detach();
         runnable

@@ -1752,7 +1752,6 @@ pub(crate) enum WaitConfig {
     None,
 }
 
-#[non_exhaustive]
 pub(crate) enum Error {
     /// The clipboard contents were not available in the requested format.
     /// This could either be due to the clipboard being empty or the clipboard contents having

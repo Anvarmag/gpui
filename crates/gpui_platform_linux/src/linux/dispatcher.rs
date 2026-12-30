@@ -1,10 +1,8 @@
-use calloop::PostAction;
-
 use std::{sync::Arc, thread, time::Duration};
 
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueSender, RunnableVariant, ThreadPriority, TimerQueue,
-    WakeQueueReceiver, WakeQueueSender, run_runnable, spawn_background_threads,
+    run_runnable, spawn_background_threads,
 };
 
 /// Ends the process if the task panics, as on macOS and Windows, instead of the thread that
@@ -16,7 +14,6 @@ fn run_background_task(runnable: RunnableVariant) {
 }
 
 pub(crate) struct LinuxDispatcher {
-    main_sender: PriorityQueueCalloopSender<RunnableVariant>,
     timers: Arc<TimerQueue>,
     background_sender: PriorityQueueSender<RunnableVariant>,
     _background_threads: Vec<thread::JoinHandle<()>>,
@@ -24,12 +21,11 @@ pub(crate) struct LinuxDispatcher {
 }
 
 impl LinuxDispatcher {
-    pub(crate) fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
+    pub(crate) fn new() -> Self {
         let (background_sender, timers, background_threads) =
             spawn_background_threads("Worker", "Timer", || {}, run_background_task);
 
         Self {
-            main_sender,
             timers,
             background_sender,
             _background_threads: background_threads,
@@ -53,15 +49,6 @@ impl PlatformDispatcher for LinuxDispatcher {
         self.background_sender
             .send(priority, runnable)
             .unwrap_or_else(|_| panic!("blocking sender returned without value"));
-    }
-
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
-        self.main_sender
-            .sender
-            .send_or_forget(priority, runnable, || {
-                self.main_sender.ping.0.ping();
-                true
-            });
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
@@ -116,134 +103,16 @@ fn set_high_thread_priority() {
         );
     }
 }
-
-struct PingOnDrop(calloop::ping::Ping);
-
-impl Drop for PingOnDrop {
-    fn drop(&mut self) {
-        self.0.ping();
-    }
-}
-
-pub(crate) struct PriorityQueueCalloopSender<T> {
-    sender: WakeQueueSender<T>,
-    // Dropped after `sender` so the receiver observes disconnection after the final ping.
-    ping: PingOnDrop,
-}
-
-impl<T> PriorityQueueCalloopSender<T> {
-    #[cfg(test)]
-    fn send(&self, priority: Priority, item: T) -> Result<(), gpui::queue::SendError<T>> {
-        self.sender.send(priority, item, || {
-            self.ping.0.ping();
-            true
-        })
-    }
-}
-
-pub(crate) struct PriorityQueueCalloopReceiver<T> {
-    receiver: WakeQueueReceiver<T>,
-    source: calloop::ping::PingSource,
-}
-
-impl<T> PriorityQueueCalloopReceiver<T> {
-    pub(crate) fn new() -> (PriorityQueueCalloopSender<T>, Self) {
-        let (ping, source) = calloop::ping::make_ping().expect("Failed to create a Ping.");
-        let (sender, receiver) = WakeQueueReceiver::new();
-
-        (
-            PriorityQueueCalloopSender {
-                sender,
-                ping: PingOnDrop(ping),
-            },
-            Self { receiver, source },
-        )
-    }
-}
-
-use calloop::channel::Event;
-
-#[derive(Debug)]
-pub(crate) struct ChannelError(calloop::ping::PingError);
-
-impl std::fmt::Display for ChannelError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl std::error::Error for ChannelError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
-    type Event = Event<T>;
-    type Metadata = ();
-    type Ret = ();
-    type Error = ChannelError;
-
-    fn process_events<F>(
-        &mut self,
-        readiness: calloop::Readiness,
-        token: calloop::Token,
-        mut callback: F,
-    ) -> Result<calloop::PostAction, Self::Error>
-    where
-        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
-    {
-        let mut disconnected = false;
-
-        let action = self
-            .source
-            .process_events(readiness, token, |(), &mut ()| {
-                loop {
-                    match self.receiver.try_pop_or_disarm(|| {}) {
-                        Ok(Some(runnable)) => callback(Event::Msg(runnable), &mut ()),
-                        Ok(None) => break,
-                        Err(_) => {
-                            disconnected = true;
-                            callback(Event::Closed, &mut ());
-                            break;
-                        }
-                    }
-                }
-            })
-            .map_err(ChannelError)?;
-
-        if disconnected {
-            Ok(PostAction::Remove)
-        } else {
-            Ok(action)
-        }
-    }
-
-    fn register(
-        &mut self,
-        poll: &mut calloop::Poll,
-        token_factory: &mut calloop::TokenFactory,
-    ) -> calloop::Result<()> {
-        self.source.register(poll, token_factory)
-    }
-
-    fn reregister(
-        &mut self,
-        poll: &mut calloop::Poll,
-        token_factory: &mut calloop::TokenFactory,
-    ) -> calloop::Result<()> {
-        self.source.reregister(poll, token_factory)
-    }
-
-    fn unregister(&mut self, poll: &mut calloop::Poll) -> calloop::Result<()> {
-        self.source.unregister(poll)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::platform::LinuxCommon;
+    use calloop::PostAction;
+    use futures::{FutureExt as _, channel::oneshot};
+    use gpui::ForegroundSession;
     use std::{
+        cell::RefCell,
+        rc::Rc,
         sync::{
             atomic::{AtomicUsize, Ordering},
             mpsc,
@@ -261,9 +130,6 @@ mod tests {
         fn dispatch(&self, runnable: RunnableVariant, _: Priority) {
             self.0.send(runnable).unwrap();
         }
-        fn dispatch_on_main_thread(&self, _: RunnableVariant, _: Priority) {
-            unreachable!()
-        }
         fn dispatch_after(&self, _: Duration, _: RunnableVariant) {
             unreachable!()
         }
@@ -280,16 +146,14 @@ mod tests {
     #[test]
     fn timers_wake_in_deadline_order_and_stop_on_drop() {
         let (capture, tasks) = mpsc::channel();
-        let executor =
-            gpui::ForegroundExecutor::new(Arc::new(Capture(capture))).background_executor();
+        let executor = gpui::BackgroundExecutor::new(Arc::new(Capture(capture)));
         let (tx, rx) = mpsc::channel();
         let task = |id| {
             let tx = tx.clone();
             executor.spawn(async move { tx.send(id).unwrap() }).detach();
             tasks.recv().unwrap()
         };
-        let (sender, _receiver) = PriorityQueueCalloopReceiver::new();
-        let mut dispatcher = LinuxDispatcher::new(sender);
+        let mut dispatcher = LinuxDispatcher::new();
         dispatcher.dispatch_after(Duration::from_secs(60), task(4));
         dispatcher.dispatch_after(Duration::MAX, task(5));
         dispatcher.dispatch_after(Duration::ZERO, task(0));
@@ -339,11 +203,9 @@ mod tests {
     }
 
     fn run_panicking_task(place: &str) {
-        let (sender, _receiver) = PriorityQueueCalloopReceiver::new();
-        let dispatcher = LinuxDispatcher::new(sender);
+        let dispatcher = LinuxDispatcher::new();
         let (capture, tasks) = mpsc::channel();
-        gpui::ForegroundExecutor::new(Arc::new(Capture(capture)))
-            .background_executor()
+        gpui::BackgroundExecutor::new(Arc::new(Capture(capture)))
             .spawn(async { panic!("expected") })
             .detach();
         let runnable = tasks.recv().unwrap();
@@ -356,7 +218,6 @@ mod tests {
         let (_open, never) = mpsc::channel::<()>();
         never.recv_timeout(Duration::from_secs(10)).unwrap_err();
     }
-
     struct CountingSource<S> {
         inner: S,
         process_calls: Arc<AtomicUsize>,
@@ -403,149 +264,70 @@ mod tests {
     }
 
     #[test]
-    fn calloop_works() {
+    fn calloop_delivers_foreground_work_and_releases_it_on_teardown() {
         let mut event_loop = calloop::EventLoop::try_new().unwrap();
         let handle = event_loop.handle();
+        let (common, ping, power) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+        let tokens = LinuxCommon::register_sources(&common, &handle, ping, power).unwrap();
+        let executor = common.borrow().foreground_executor.clone();
 
-        let (tx, rx) = PriorityQueueCalloopReceiver::new();
+        let mut ran = executor.spawn(async { 42 });
+        assert!(!ran.is_ready());
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert_eq!((&mut ran).now_or_never(), Some(42));
 
-        struct Data {
-            got_msg: bool,
-            got_closed: bool,
+        let (sent, received) = oneshot::channel::<()>();
+        let queued = executor.spawn(async move { drop(sent) });
+        for token in tokens {
+            handle.remove(token);
         }
-
-        let mut data = Data {
-            got_msg: false,
-            got_closed: false,
-        };
-
-        let _channel_token = handle
-            .insert_source(rx, move |evt, &mut (), data: &mut Data| match evt {
-                Event::Msg(()) => {
-                    data.got_msg = true;
-                }
-
-                Event::Closed => {
-                    data.got_closed = true;
-                }
-            })
-            .unwrap();
-
-        // nothing is sent, nothing is received
-        event_loop
-            .dispatch(Some(::std::time::Duration::ZERO), &mut data)
-            .unwrap();
-
-        assert!(!data.got_msg);
-        assert!(!data.got_closed);
-        // a message is send
-
-        tx.send(Priority::Medium, ()).unwrap();
-        event_loop
-            .dispatch(Some(::std::time::Duration::ZERO), &mut data)
-            .unwrap();
-
-        assert!(data.got_msg);
-        assert!(!data.got_closed);
-
-        // the sender is dropped
-        drop(tx);
-        event_loop
-            .dispatch(Some(::std::time::Duration::ZERO), &mut data)
-            .unwrap();
-
-        assert!(data.got_msg);
-        assert!(data.got_closed);
+        drop(common);
+        assert_eq!(queued.fallible().now_or_never(), Some(None));
+        assert!(received.now_or_never().unwrap().is_err());
     }
 
     #[test]
-    fn calloop_drains_burst_with_per_priority_fifo_and_no_spurious_rewake() {
+    fn calloop_drains_a_burst_in_order_without_a_spurious_rewake() {
         let mut event_loop = calloop::EventLoop::try_new().unwrap();
-        let (tx, rx) = PriorityQueueCalloopReceiver::<(usize, usize)>::new();
+        let (ping, source) = calloop::ping::make_ping().unwrap();
+        let session = Rc::new(ForegroundSession::with_wake(
+            Arc::new(LinuxDispatcher::new()),
+            move || ping.ping(),
+        ));
         let process_calls = Arc::new(AtomicUsize::new(0));
         let source = CountingSource {
-            inner: rx,
-            process_calls: Arc::clone(&process_calls),
+            inner: source,
+            process_calls: process_calls.clone(),
         };
-
-        struct State {
-            per_priority: [Vec<usize>; 3],
-            total: usize,
-            closed: bool,
-        }
-
         event_loop
             .handle()
-            .insert_source(source, |evt, &mut (), state: &mut State| match evt {
-                Event::Msg((bucket, seq)) => {
-                    state.per_priority[bucket].push(seq);
-                    state.total += 1;
+            .insert_source(source, {
+                let session = session.clone();
+                move |(), &mut (), &mut ()| {
+                    for _ in 0..session.pending_turns() {
+                        assert!(session.turn());
+                    }
+                    session.rearm_or_wake();
                 }
-                Event::Closed => state.closed = true,
             })
             .unwrap();
 
-        let mut state = State {
-            per_priority: [Vec::new(), Vec::new(), Vec::new()],
-            total: 0,
-            closed: false,
-        };
-        let mut next_seq = [0usize; 3];
-        for i in 0..64 {
-            let (bucket, priority) = match i % 3 {
-                0 => (0, Priority::High),
-                1 => (1, Priority::Medium),
-                _ => (2, Priority::Low),
-            };
-            let seq = next_seq[bucket];
-            next_seq[bucket] += 1;
-            tx.send(priority, (bucket, seq)).unwrap();
+        let executor = session.executor();
+        let polled = Rc::new(RefCell::new(Vec::new()));
+        for (first, last, expected_calls) in [(0, 64, 1), (64, 67, 2)] {
+            for index in first..last {
+                let polled = polled.clone();
+                executor
+                    .spawn(async move { polled.borrow_mut().push(index) })
+                    .detach();
+            }
+            event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+            assert_eq!(*polled.borrow(), (0..last).collect::<Vec<_>>());
+            assert_eq!(process_calls.load(Ordering::Relaxed), expected_calls);
+            event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+            assert_eq!(process_calls.load(Ordering::Relaxed), expected_calls);
         }
-
-        event_loop
-            .dispatch(Some(Duration::ZERO), &mut state)
-            .unwrap();
-        assert_eq!(state.total, 64);
-        assert!(!state.closed);
-        assert_eq!(process_calls.load(Ordering::Relaxed), 1);
-
-        // A follow-up dispatch with no new sends must not wake the source again.
-        event_loop
-            .dispatch(Some(Duration::ZERO), &mut state)
-            .unwrap();
-        assert_eq!(process_calls.load(Ordering::Relaxed), 1);
-
-        // Sending again after idle arms a fresh wake and preserves per-priority FIFO.
-        for (bucket, priority) in [
-            (0, Priority::High),
-            (1, Priority::Medium),
-            (2, Priority::Low),
-        ] {
-            let seq = next_seq[bucket];
-            next_seq[bucket] += 1;
-            tx.send(priority, (bucket, seq)).unwrap();
-        }
-        event_loop
-            .dispatch(Some(Duration::ZERO), &mut state)
-            .unwrap();
-        assert_eq!(state.total, 67);
-        assert_eq!(process_calls.load(Ordering::Relaxed), 2);
-
-        event_loop
-            .dispatch(Some(Duration::ZERO), &mut state)
-            .unwrap();
-        assert_eq!(process_calls.load(Ordering::Relaxed), 2);
-
-        for bucket in 0..3 {
-            let expected: Vec<usize> = (0..next_seq[bucket]).collect();
-            assert_eq!(state.per_priority[bucket], expected);
-        }
-
-        drop(tx);
-        event_loop
-            .dispatch(Some(Duration::ZERO), &mut state)
-            .unwrap();
-        assert!(state.closed);
     }
 
     #[test]
@@ -555,81 +337,57 @@ mod tests {
         const TOTAL: usize = THREADS * PER_THREAD;
 
         let mut event_loop = calloop::EventLoop::try_new().unwrap();
-        let (tx, rx) = PriorityQueueCalloopReceiver::<(usize, usize, usize, usize)>::new();
-        let tx = Arc::new(tx);
-
-        struct State {
-            count: usize,
-            sum: usize,
-            next_seq: [[usize; 3]; THREADS],
-            closed: bool,
-        }
-
-        let mut state = State {
-            count: 0,
-            sum: 0,
-            next_seq: [[0; 3]; THREADS],
-            closed: false,
-        };
-        event_loop
-            .handle()
-            .insert_source(rx, |evt, &mut (), state: &mut State| match evt {
-                Event::Msg((tid, bucket, seq, val)) => {
-                    assert_eq!(seq, state.next_seq[tid][bucket]);
-                    state.next_seq[tid][bucket] += 1;
-                    state.count += 1;
-                    state.sum += val;
-                }
-                Event::Closed => state.closed = true,
-            })
-            .unwrap();
-
+        let (common, ping, power) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+        let handle = event_loop.handle();
+        let tokens = LinuxCommon::register_sources(&common, &handle, ping, power).unwrap();
+        let foreground = common.borrow().foreground_executor.to_send();
+        let received = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let workers = (0..THREADS)
-            .map(|tid| {
-                let tx = Arc::clone(&tx);
+            .map(|thread_id| {
+                let foreground = foreground.clone();
+                let received = received.clone();
                 thread::spawn(move || {
-                    let mut next_seq = [0usize; 3];
-                    for i in 0..PER_THREAD {
-                        let val = tid * PER_THREAD + i;
-                        let (bucket, priority) = match i % 3 {
-                            0 => (0, Priority::High),
-                            1 => (1, Priority::Medium),
-                            _ => (2, Priority::Low),
-                        };
-                        let seq = next_seq[bucket];
-                        next_seq[bucket] += 1;
-                        tx.send(priority, (tid, bucket, seq, val)).unwrap();
+                    for sequence in 0..PER_THREAD {
+                        let received = received.clone();
+                        foreground
+                            .spawn(async move {
+                                received.lock().push((thread_id, sequence));
+                            })
+                            .detach();
                     }
                 })
             })
             .collect::<Vec<_>>();
 
-        // Keep `tx` alive until all messages arrive so `Drop::drop` cannot mask a lost wakeup.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while state.count < TOTAL && Instant::now() < deadline {
+        while received.lock().len() < TOTAL && Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             event_loop
-                .dispatch(Some(remaining.min(Duration::from_secs(2))), &mut state)
+                .dispatch(Some(remaining.min(Duration::from_secs(2))), &mut ())
                 .unwrap();
         }
         for worker in workers {
             worker.join().unwrap();
         }
 
+        let received = received.lock();
         assert_eq!(
-            state.count, TOTAL,
-            "all messages must be delivered before sender drop"
+            received.len(),
+            TOTAL,
+            "all turns must run before sender drop"
         );
-        assert_eq!(state.sum, TOTAL * (TOTAL - 1) / 2);
-        assert!(!state.closed);
-
-        drop(tx);
-        event_loop
-            .dispatch(Some(Duration::from_millis(100)), &mut state)
-            .unwrap();
-        assert!(
-            state.closed,
-            "receiver must observe closure after all senders drop"
-        );
+        for thread_id in 0..THREADS {
+            assert!(
+                received
+                    .iter()
+                    .filter(|&&(id, _)| id == thread_id)
+                    .map(|&(_, sequence)| sequence)
+                    .eq(0..PER_THREAD)
+            );
+        }
+        for token in tokens {
+            handle.remove(token);
+        }
     }
 }

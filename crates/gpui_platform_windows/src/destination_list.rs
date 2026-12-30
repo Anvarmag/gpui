@@ -324,7 +324,7 @@ mod tests {
     use std::{path::PathBuf, sync::Arc, time::Duration};
 
     use gpui::{
-        ForegroundExecutor, MenuItem, NoAction, PlatformDispatcher, Priority, RunnableVariant,
+        ForegroundSession, MenuItem, NoAction, PlatformDispatcher, Priority, RunnableVariant,
         SharedString, ThreadPriority, Unbind,
     };
     use parking_lot::Mutex;
@@ -436,9 +436,6 @@ mod tests {
         fn dispatch(&self, runnable: RunnableVariant, _: Priority) {
             self.0.lock().push(runnable);
         }
-        fn dispatch_on_main_thread(&self, _: RunnableVariant, _: Priority) {
-            unreachable!()
-        }
         fn dispatch_after(&self, _: Duration, _: RunnableVariant) {
             unreachable!()
         }
@@ -460,7 +457,8 @@ mod tests {
         unsafe { SetCurrentProcessExplicitAppUserModelID(w!("gpui.tests.jump-list"))? };
         let _com = ComApartment::new(COINIT_APARTMENTTHREADED)?;
         let dispatcher = Arc::new(LastFirst::default());
-        let executor = ForegroundExecutor::new(dispatcher.clone());
+        let session = ForegroundSession::with_wake(dispatcher.clone(), || unreachable!());
+        let executor = session.executor();
         let mut jump_list = JumpList::default();
         let [older, newer] =
             ["older", "newer"].map(|name| format!("gpui-{name}-{}", std::process::id()));
@@ -494,7 +492,9 @@ mod tests {
 
     #[test]
     fn dock_menu_leaves_out_disabled_items() {
-        let executor = ForegroundExecutor::new(Arc::new(LastFirst::default()));
+        let session =
+            ForegroundSession::with_wake(Arc::new(LastFirst::default()), || unreachable!());
+        let executor = session.executor();
         let mut jump_list = JumpList::default();
         let menu = vec![
             MenuItem::action("Unavailable", NoAction {}).disabled(true),

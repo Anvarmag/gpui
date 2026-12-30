@@ -3,12 +3,12 @@
 use super::{TestWindow, TestWindowState};
 use crate::{
     Bounds, Decorations, DisplayId, FileDropEvent, Pixels, PlatformInput, PlatformWindow as _,
-    Point, RequestFrameOptions, WindowVisibility, platform::test::TestDisplay,
+    Point, RequestFrameOptions, WindowInsets, WindowVisibility, platform::test::TestDisplay,
 };
 #[cfg(test)]
 use crate::{
     KeyDownEvent, NativeViewId, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowControlArea, WindowInsets,
+    WindowAppearance, WindowControlArea,
 };
 use std::{path::PathBuf, rc::Rc};
 
@@ -52,15 +52,15 @@ impl TestWindowState {
 
 impl TestWindow {
     pub(crate) fn title(&self) -> Option<String> {
-        self.0.lock().title.clone()
+        self.state.borrow().title.clone()
     }
 
     pub(crate) fn document_path(&self) -> Option<PathBuf> {
-        self.0.lock().document_path.clone()
+        self.state.borrow().document_path.clone()
     }
 
     pub(crate) fn previewed_file(&self) -> Option<(PathBuf, Vec<crate::KeybindingKeystroke>)> {
-        self.0.lock().previewed_file.clone()
+        self.state.borrow().previewed_file.clone()
     }
 
     pub(crate) fn simulate_should_close(&self) -> bool {
@@ -94,7 +94,7 @@ impl TestWindow {
 
     /// Changes the window's visibility and notifies the application.
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
-        self.0.lock().visibility = visibility;
+        self.state.borrow_mut().visibility = visibility;
         self.callbacks()
             .visibility_change
             .with(|callback| callback(visibility));
@@ -103,37 +103,37 @@ impl TestWindow {
     /// The display that the platform was asked to open the window on.
     #[cfg(test)]
     pub(crate) fn requested_display_id(&self) -> Option<DisplayId> {
-        self.0.lock().requested_display_id
+        self.state.borrow_mut().requested_display_id
     }
 
     /// The placement that the platform was asked for, if the window is an anchored popup.
     #[cfg(test)]
     pub(crate) fn requested_popup(&self) -> Option<crate::popup::PopupOptions> {
-        self.0.lock().requested_popup.clone()
+        self.state.borrow_mut().requested_popup.clone()
     }
 
     /// Where the input method was last told that the caret is.
     #[cfg(test)]
     pub(crate) fn ime_position(&self) -> Option<Bounds<Pixels>> {
-        self.0.lock().ime_position
+        self.state.borrow_mut().ime_position
     }
 
     /// The region the application last limited input to.
     #[cfg(test)]
     pub(crate) fn input_region(&self) -> Option<Vec<Bounds<Pixels>>> {
-        self.0.lock().input_region.clone()
+        self.state.borrow_mut().input_region.clone()
     }
 
     /// The width of the invisible decorations the application last asked for.
     #[cfg(test)]
     pub(crate) fn client_inset(&self) -> Option<Pixels> {
-        self.0.lock().client_inset
+        self.state.borrow_mut().client_inset
     }
 
     /// The minimum content size the application last asked for.
     #[cfg(test)]
     pub(crate) fn min_size(&self) -> Option<Size<Pixels>> {
-        self.0.lock().min_size
+        self.state.borrow_mut().min_size
     }
 
     /// The corner radii the application last asked for.
@@ -143,7 +143,7 @@ impl TestWindow {
         feature = "wayland"
     ))]
     pub(crate) fn client_corner_radii(&self) -> Option<crate::Corners<Pixels>> {
-        self.0.lock().client_corner_radii
+        self.state.borrow_mut().client_corner_radii
     }
 
     /// The exclusive zone the application last asked for.
@@ -153,27 +153,35 @@ impl TestWindow {
         feature = "wayland"
     ))]
     pub(crate) fn exclusive_zone(&self) -> Option<Pixels> {
-        self.0.lock().exclusive_zone
+        self.state.borrow_mut().exclusive_zone
     }
 
     /// Moves the window to the display with the given ID.
     pub fn simulate_move_to_display(&self, display_id: DisplayId) {
-        self.0.lock().display = Rc::new(TestDisplay::with_id(display_id));
+        self.state.borrow_mut().display = Rc::new(TestDisplay::with_id(display_id));
         self.callbacks().display_changed.with(|callback| callback());
     }
 
     /// Changes the visible viewport without resizing the window.
     pub fn simulate_visual_viewport_change(&self, bounds: Bounds<Pixels>) {
-        self.0.lock().visual_viewport = Some(bounds);
+        self.state.borrow_mut().visual_viewport = Some(bounds);
         self.callbacks()
             .visual_viewport_changed
             .with(|callback| callback());
     }
 
+    /// Changes the regions that system UI and the keyboard cover, and notifies the application.
+    pub fn simulate_insets_change(&self, insets: WindowInsets) {
+        self.state.borrow_mut().insets = insets.clone();
+        self.callbacks()
+            .insets_changed
+            .with(|callback| callback(insets));
+    }
+
     /// Simulates a display scale change through the resize callback, preserving logical bounds.
     pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
         let size = {
-            let mut lock = self.0.lock();
+            let mut lock = self.state.borrow_mut();
             lock.scale_factor = scale_factor;
             lock.bounds.size
         };
@@ -183,19 +191,19 @@ impl TestWindow {
     /// Moves the pointer without an event, as when the window moves under it.
     #[cfg(test)]
     pub(crate) fn place_pointer(&self, position: Point<Pixels>) {
-        self.0.lock().mouse_position = position;
+        self.state.borrow_mut().mouse_position = position;
     }
 
     /// Maximizes the window without a new size, which backends report as a move.
     #[cfg(test)]
     pub(crate) fn maximize_in_place(&self) {
-        self.0.lock().is_maximized = true;
+        self.state.borrow_mut().is_maximized = true;
         self.callbacks().moved.with(|callback| callback());
     }
 
     /// Changes the window decorations and notifies the application.
     pub fn simulate_decorations_change(&self, decorations: Decorations) {
-        self.0.lock().decorations = decorations;
+        self.state.borrow_mut().decorations = decorations;
         self.callbacks()
             .appearance_changed
             .with(|callback| callback());
@@ -203,28 +211,28 @@ impl TestWindow {
 
     /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
     pub fn draw_count(&self) -> usize {
-        self.0.lock().draw_count
+        self.state.borrow().draw_count
     }
 
     /// Returns how many times the application asked to minimize this window.
     pub fn minimize_count(&self) -> usize {
-        self.0.lock().minimize_count
+        self.state.borrow().minimize_count
     }
 
     /// Returns how many times the application handed a window move to the platform.
     pub fn window_move_count(&self) -> usize {
-        self.0.lock().window_move_count
+        self.state.borrow().window_move_count
     }
 
     /// Returns where the application last asked to open the native window menu.
     pub fn window_menu_position(&self) -> Option<Point<Pixels>> {
-        self.0.lock().window_menu_position
+        self.state.borrow().window_menu_position
     }
 
     /// Reports a hover transition to the application. Does nothing if the state is unchanged.
     fn set_hovered(&self, hovered: bool) {
         {
-            let mut state = self.0.lock();
+            let mut state = self.state.borrow_mut();
             if state.hovered == hovered {
                 return;
             }
@@ -239,7 +247,7 @@ impl TestWindow {
     /// that usually follows.
     #[cfg(test)]
     pub(crate) fn simulate_mouse_enter(&self, position: Point<Pixels>) {
-        self.0.lock().mouse_position = position;
+        self.state.borrow_mut().mouse_position = position;
         self.set_hovered(true);
     }
 
@@ -263,14 +271,15 @@ impl TestWindow {
             | PlatformInput::TouchDrag(_)
             | PlatformInput::BackGesture(_) => {}
         }
-        let mut lock = self.0.lock();
-        if let PlatformInput::MouseMove(_) = &event
-            && let Some(platform) = lock.platform.upgrade()
         {
-            platform.restore_cursor_visibility();
+            let mut state = self.state.borrow_mut();
+            if let PlatformInput::MouseMove(_) = &event
+                && let Some(platform) = state.platform.upgrade()
+            {
+                platform.restore_cursor_visibility();
+            }
+            state.track_input(&event);
         }
-        lock.track_input(&event);
-        drop(lock);
         self.callbacks().dispatch_input(event)
     }
 }
@@ -278,11 +287,11 @@ impl TestWindow {
 #[cfg(test)]
 impl TestWindow {
     pub(crate) fn a11y_window_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.0.lock().a11y_window_bounds
+        self.state.borrow_mut().a11y_window_bounds
     }
 
     pub(crate) fn simulate_subpixel_rendering_support(&self, supported: bool) {
-        self.0.lock().supports_subpixel_rendering = supported;
+        self.state.borrow_mut().supports_subpixel_rendering = supported;
     }
 
     pub(crate) fn simulate_close(&self) {
@@ -292,38 +301,31 @@ impl TestWindow {
         }
     }
 
-    pub(crate) fn simulate_insets_change(&self, insets: WindowInsets) {
-        self.0.lock().insets = insets.clone();
-        self.callbacks()
-            .insets_changed
-            .with(|callback| callback(insets));
-    }
-
     pub(crate) fn virtual_keyboard_requests(&self) -> usize {
-        self.0.lock().virtual_keyboard_requests
+        self.state.borrow().virtual_keyboard_requests
     }
 
     pub(crate) fn virtual_keyboard_dismissals(&self) -> usize {
-        self.0.lock().virtual_keyboard_dismissals
+        self.state.borrow().virtual_keyboard_dismissals
     }
 
     /// Every [`TextInputConfiguration`] forwarded to this window, in order.
     pub(crate) fn text_input_configurations(&self) -> Vec<TextInputConfiguration> {
-        self.0.lock().text_input_configurations.clone()
+        self.state.borrow().text_input_configurations.clone()
     }
 
     pub(crate) fn text_input_state_changes(&self) -> Vec<TextInputStateChange> {
-        self.0.lock().text_input_state_changes.clone()
+        self.state.borrow().text_input_state_changes.clone()
     }
 
     /// How many native views are attached to the window.
     pub(crate) fn attached_native_view_count(&self) -> usize {
-        self.0.lock().attached_native_views.get()
+        self.state.borrow().attached_native_views.get()
     }
 
     /// The native view the window last gave keyboard input to.
     pub(crate) fn focused_native_view(&self) -> Option<NativeViewId> {
-        self.0.lock().focused_native_view
+        self.state.borrow().focused_native_view
     }
 
     /// Asks the window which native view a mouse event at `position` reaches.
@@ -346,14 +348,14 @@ impl TestWindow {
 
     /// Acts as if the user moved keyboard input to a native view through the platform.
     pub(crate) fn simulate_native_view_focused(&self, id: NativeViewId) {
-        self.0.lock().focused_native_view = Some(id);
+        self.state.borrow_mut().focused_native_view = Some(id);
         self.callbacks()
             .native_view_focused
             .with(|callback| callback(id));
     }
 
     pub(crate) fn simulate_appearance_change(&self, appearance: WindowAppearance) {
-        self.0.lock().appearance = appearance;
+        self.state.borrow_mut().appearance = appearance;
         self.callbacks()
             .appearance_changed
             .with(|callback| callback());
@@ -361,7 +363,7 @@ impl TestWindow {
 
     /// Returns how many times this window's frame waker has been invoked.
     pub(crate) fn frame_wake_count(&self) -> usize {
-        self.0.lock().frame_wake_count.get()
+        self.state.borrow().frame_wake_count.get()
     }
 
     /// Queries the window control at a logical client point without moving the pointer.
@@ -375,15 +377,15 @@ impl TestWindow {
     }
 
     pub(crate) fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
-        self.0.lock().external_drag_files.clone()
+        self.state.borrow().external_drag_files.clone()
     }
 
     pub(crate) fn external_drag_text(&self) -> Option<crate::TextDrag> {
-        self.0.lock().external_drag_text.clone()
+        self.state.borrow_mut().external_drag_text.clone()
     }
 
     pub(crate) fn set_start_external_drag_result(&self, result: bool) {
-        self.0.lock().start_external_drag_result = result;
+        self.state.borrow_mut().start_external_drag_result = result;
     }
 }
 
@@ -396,7 +398,13 @@ fn accessibility_callbacks_refresh_the_window_and_deliver_actions_once(
 
     let (_, mut cx) = cx.add_window_view(|_, _| crate::EmptyView);
     cx.run_until_parked_with_frame();
-    let callbacks = cx.platform_window().0.lock().a11y_callbacks.take().unwrap();
+    let callbacks = cx
+        .platform_window()
+        .state
+        .borrow_mut()
+        .a11y_callbacks
+        .take()
+        .unwrap();
     let tree = (callbacks.activation)().unwrap();
     cx.run_until_parked_with_frame();
     let received = Rc::new(std::cell::RefCell::new(Vec::new()));

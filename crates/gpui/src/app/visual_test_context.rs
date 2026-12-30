@@ -63,10 +63,10 @@ impl VisualTestAppContext {
         platform: Rc<dyn Platform>,
         asset_source: Arc<dyn AssetSource>,
     ) -> Self {
-        let runtime = Rc::new(crate::test::new_runtime(crate::test::default_seed()));
+        let runtime = Rc::new(crate::test::new_runtime(gpui_scheduler::default_seed()));
         let platform = Rc::new(VisualTestPlatform::new(
             platform,
-            runtime.scheduler().foreground().into(),
+            runtime.driver().foreground().into(),
         ));
         let app = start_test_app(platform.clone(), asset_source);
         Self {
@@ -122,14 +122,14 @@ impl VisualTestAppContext {
     /// Runs all pending foreground and background tasks until there's nothing left to do.
     /// This is essential for processing async operations like tooltip timers.
     pub fn run_until_parked(&self) {
-        self.runtime.scheduler().run();
+        self.runtime.driver().run();
     }
 
     /// Advances the simulated clock by the given duration and processes any tasks
     /// that become ready. This is essential for testing time-based behaviors like
     /// tooltip delays.
     pub fn advance_clock(&self, duration: Duration) {
-        self.runtime.scheduler().advance_clock(duration);
+        self.runtime.driver().advance_clock(duration);
     }
 
     /// Updates the app state.
@@ -260,7 +260,7 @@ impl VisualTestAppContext {
         predicate: impl Fn(&T) -> bool,
         timeout: Duration,
     ) -> Result<()> {
-        crate::test::wait_for(self.runtime.scheduler(), timeout, || {
+        crate::test::wait_for(self.runtime.driver(), timeout, || {
             self.read(|cx| predicate(entity.read(cx)))
         })
         .await
@@ -305,7 +305,7 @@ mod tests {
     fn visual_click_on_a_closed_window_panics_but_screenshot_returns_an_error() {
         let runtime = crate::test::new_runtime(0);
         let mut cx =
-            VisualTestAppContext::new(TestPlatform::new(runtime.scheduler().foreground().into()));
+            VisualTestAppContext::new(TestPlatform::new(runtime.driver().foreground().into()));
         let window = cx
             .open_offscreen_window_default(|_, app| app.new(|_| Empty))
             .expect("open visual test window")
@@ -320,7 +320,7 @@ mod tests {
     fn last_visual_context_cancels_pending_tasks_before_the_leak_check() {
         let platform_runtime = crate::test::new_runtime(0);
         let mut cx = VisualTestAppContext::new(TestPlatform::new(
-            platform_runtime.scheduler().foreground().into(),
+            platform_runtime.driver().foreground().into(),
         ));
         let entity = cx.new(|_| ());
         let (wake, woken) = futures::channel::oneshot::channel::<()>();
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn shares_app_text_system() {
         let runtime = crate::test::new_runtime(0);
-        let platform = TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = TestPlatform::new(runtime.driver().foreground().into());
         let cx = VisualTestAppContext::new(platform);
         cx.read(|app| {
             assert!(Arc::ptr_eq(
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn update_and_set_global_flush_effects() {
         let runtime = crate::test::new_runtime(0);
-        let platform = TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = TestPlatform::new(runtime.driver().foreground().into());
         let mut cx = VisualTestAppContext::new(platform);
         let notifications = Rc::new(Cell::new(0));
 

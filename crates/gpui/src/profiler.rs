@@ -111,7 +111,7 @@ impl std::fmt::Debug for TaskTiming {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskTiming")
             .field("location", &self.location)
-            .field("since_spawned", &self.spawned.0.elapsed())
+            .field("since_spawned", &self.spawned.instant().elapsed())
             .field("last_poll_duration", &self.poll_duration())
             .field("total_runtime", &self.since_spawn())
             .finish()
@@ -140,7 +140,7 @@ impl TaskTiming {
         let now = Instant::now();
         Self {
             location: std::panic::Location::caller(),
-            spawned: SpawnTime(now),
+            spawned: SpawnTime::new(now),
             start: now,
             end: YieldTime(now),
         }
@@ -153,7 +153,7 @@ impl TaskTiming {
 
     #[inline(always)]
     fn since_spawn(&self) -> Duration {
-        self.end.0 - self.spawned.0
+        self.end.0 - self.spawned.instant()
     }
 }
 
@@ -790,7 +790,9 @@ impl Drop for ThreadTimings {
 
 #[doc(hidden)]
 /// Records that the task spawned at `spawned` from `location` started a poll.
-/// Called by the platform dispatchers, whose clock is the system clock.
+/// Called by [`ForegroundSession`](crate::ForegroundSession) for each foreground
+/// turn and by the platform dispatchers for the tasks they run themselves. The
+/// clock of both is the system clock.
 #[cfg_attr(not(feature = "profiler"), inline)]
 pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
     #[cfg(feature = "profiler")]
@@ -817,8 +819,8 @@ pub(crate) fn update_running_task_at(
 pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop + use<> {
     THREAD_TIMINGS.with(|timings| {
         timings.lock().start_task(ActiveTiming {
-            spawned: metadata.spawned,
-            location: metadata.location,
+            spawned: metadata.spawned(),
+            location: metadata.location(),
             kind: TaskKind::Blocking,
             start: Instant::now(),
         });
@@ -842,8 +844,8 @@ pub(crate) fn profile_blocking_task(_metadata: &crate::RunnableMeta) -> impl Dro
 }
 
 #[doc(hidden)]
-/// Records that the poll begun with [`update_running_task`] yielded. Called by
-/// the platform dispatchers, whose clock is the system clock.
+/// Records that the poll begun with [`update_running_task`] yielded. Its
+/// callers are the same, and so is their clock.
 #[cfg_attr(not(feature = "profiler"), inline)]
 pub fn save_task_timing() {
     #[cfg(feature = "profiler")]
@@ -1908,7 +1910,7 @@ mod statistics_tests {
             let start = spawned + Duration::from_millis(waited);
             TaskTiming {
                 location: std::panic::Location::caller(),
-                spawned: SpawnTime(spawned),
+                spawned: SpawnTime::new(spawned),
                 start,
                 end: YieldTime(start + Duration::from_millis(polled)),
             }
@@ -1938,8 +1940,9 @@ mod tests {
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn spawn_blocking_preserves_kind_and_caller() {
-        let foreground = crate::ForegroundExecutor::new(Arc::new(crate::ThreadedDispatcher::new()));
-        let background = foreground.background_executor();
+        let dispatcher = Arc::new(crate::ThreadedDispatcher::new());
+        let session = dispatcher.foreground_session();
+        let background = session.executor().background_executor();
         let line = line!() + 2;
         let task = background
             .spawn_blocking(|| THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap()));
@@ -1959,7 +1962,7 @@ mod tests {
             let start = Instant::now() - Duration::from_secs(1);
             let timing = ActiveTiming {
                 location: std::panic::Location::caller(),
-                spawned: SpawnTime(start),
+                spawned: SpawnTime::new(start),
                 start,
                 kind,
             };
@@ -2001,7 +2004,7 @@ mod tests {
         let start = Instant::now();
         let mut poll = |age: Duration, duration: Duration| {
             timings.update_running_task(
-                SpawnTime(start),
+                SpawnTime::new(start),
                 std::panic::Location::caller(),
                 start + age,
             );
@@ -2028,8 +2031,10 @@ mod tests {
         let _guard = TraceTestGuard::new();
         let _trace = trace_scope();
         let dispatcher = Arc::new(crate::ThreadedDispatcher::new());
-        let foreground = crate::ForegroundExecutor::new(dispatcher.clone());
+        let session = std::rc::Rc::new(dispatcher.foreground_session());
+        let foreground = session.executor();
         let nested = dispatcher.clone();
+        let nested_session = session.clone();
         let foreground_inside = foreground.clone();
         let pushed_before =
             get_current_thread_task_timings(TasksIncluded::OnlyCompleted).total_pushed;
@@ -2037,13 +2042,13 @@ mod tests {
             .spawn(async move {
                 let outer = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
                 foreground_inside.spawn(async {}).detach();
-                assert!(nested.run_ready_main_tasks());
+                assert!(nested.run_ready_main_tasks(&nested_session));
                 let resumed = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
                 assert_eq!(resumed.location, outer.location);
                 assert_eq!(resumed.start, outer.start);
             })
             .detach();
-        dispatcher.run_until_idle();
+        dispatcher.run_until_idle(&session);
 
         let snapshot = get_current_thread_task_timings(TasksIncluded::CompletedAndRunning);
         let [inner, outer] = snapshot.timings.as_slice() else {
@@ -2071,7 +2076,7 @@ mod tests {
             guard.start_task(ActiveTiming {
                 kind: TaskKind::Cooperative,
                 location: completed_loc,
-                spawned: SpawnTime(now - Duration::from_millis(300)),
+                spawned: SpawnTime::new(now - Duration::from_millis(300)),
                 start: now - Duration::from_millis(290),
             });
             guard.save_task_timing(YieldTime(now - Duration::from_millis(250)));
@@ -2079,19 +2084,19 @@ mod tests {
             guard.start_task(ActiveTiming {
                 kind: TaskKind::Cooperative,
                 location: outer_loc,
-                spawned: SpawnTime(now - Duration::from_millis(200)),
+                spawned: SpawnTime::new(now - Duration::from_millis(200)),
                 start: now - Duration::from_millis(150),
             });
             guard.start_task(ActiveTiming {
                 kind: TaskKind::Blocking,
                 location: middle_loc,
-                spawned: SpawnTime(now - Duration::from_millis(100)),
+                spawned: SpawnTime::new(now - Duration::from_millis(100)),
                 start: now - Duration::from_millis(80),
             });
             guard.start_task(ActiveTiming {
                 kind: TaskKind::Cooperative,
                 location: inner_loc,
-                spawned: SpawnTime(now - Duration::from_millis(40)),
+                spawned: SpawnTime::new(now - Duration::from_millis(40)),
                 start: now - Duration::from_millis(20),
             });
         }
@@ -2702,7 +2707,10 @@ mod tests {
         let thread_timings = || vec![get_current_thread_timings(TasksIncluded::OnlyCompleted)];
         let mut record_and_collect = |draws: usize| {
             for _ in 0..draws {
-                update_running_task(SpawnTime(Instant::now()), std::panic::Location::caller());
+                update_running_task(
+                    SpawnTime::new(Instant::now()),
+                    std::panic::Location::caller(),
+                );
                 save_task_timing();
                 window_profiler.begin_draw();
                 window_profiler.end_draw(None, 0);
@@ -2996,7 +3004,7 @@ mod disabled_profiler_tests {
         let location = std::panic::Location::caller();
         let worker_id = std::thread::spawn(move || {
             let id = std::thread::current().id();
-            update_running_task(SpawnTime(Instant::now()), location);
+            update_running_task(SpawnTime::new(Instant::now()), location);
             save_task_timing();
             assert!(
                 !GLOBAL_THREAD_TIMINGS
@@ -3020,8 +3028,8 @@ mod disabled_profiler_tests {
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn disabled_blocking_task_hook_does_not_register_threads() {
-        let foreground = crate::ForegroundExecutor::new(Arc::new(crate::ThreadedDispatcher::new()));
-        let background = foreground.background_executor();
+        let dispatcher = Arc::new(crate::ThreadedDispatcher::new());
+        let background = dispatcher.background_executor();
         let registered = futures::executor::block_on(background.spawn_blocking(|| {
             let id = std::thread::current().id();
             GLOBAL_THREAD_TIMINGS

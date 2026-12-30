@@ -100,8 +100,6 @@ pub mod randomized_element_tree;
 
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 mod bench;
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-mod seeds;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
@@ -130,9 +128,12 @@ pub use gpui_macros::{
     overflow_style_methods, padding_style_methods, position_style_methods, property_test,
     register_action, test, visibility_style_methods,
 };
+#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
+pub use gpui_scheduler::calculate_seeds;
 pub use gpui_scheduler::{
-    DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
-    LocalExecutor as SchedulerLocalExecutor, Priority, RunnableMeta, Task, ThreadPriority, Timer,
+    Coalesced, DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant, LocalDispatch,
+    LocalExecutor as SchedulerLocalExecutor, NextIdleTurn, NotifyMode, PerTurn, Priority,
+    RunnableMeta, Task, ThreadPriority, Timer, TurnKind, WakeStatus,
 };
 pub use gpui_shared_string::SharedString;
 pub use gpui_util::arc_cow::ArcCow;
@@ -296,6 +297,8 @@ pub use platform::GlyphCorrection;
 pub use platform::HeadlessRendererFactory;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
+#[doc(inline)]
+pub use platform::RunnableVariant;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use platform::ThreadedDispatcher;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
@@ -337,10 +340,9 @@ pub use platform::{CallbackSlot, PlatformCallbacks, WindowCallbacks};
 pub use platform::{GpuStats, GpuStatsUnsupported};
 #[expect(deprecated)]
 pub use platform::{OwnedMenu, OwnedMenuItem, OwnedOsMenu};
-#[doc(inline)]
-pub use platform::{RunnableVariant, TimerResolutionGuard};
 #[cfg(any(test, feature = "test-support"))]
 pub use platform::{TestPlatform, TestWindow};
+pub use platform_scheduler::ForegroundSession;
 pub use profiler::{
     ActionStatistics, ActionTiming, ActiveTiming, GLOBAL_THREAD_TIMINGS, GlobalThreadTimings,
     GuardedTaskTimings, ProfilingCollector, SerializedLocation, SerializedTaskTiming,
@@ -378,8 +380,6 @@ pub use scene::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scene::{CompositeImage, max_channel_delta};
-#[cfg(any(test, feature = "test-support", feature = "bench-support"))]
-pub use seeds::calculate_seeds;
 pub use shared_uri::SharedUri;
 pub use spring::{
     AnimationPhase, Interpolate, SpringAnimation, SpringConfig, SpringPlayback, SpringState,
@@ -400,8 +400,6 @@ pub use svg_renderer::{
     SvgTextFont,
 };
 pub use taffy::{AvailableSpace, LayoutId};
-#[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
-pub use test::TestForegroundExecutorExt;
 #[cfg(any(test, feature = "test-support"))]
 pub use test::{
     Observation, TestBackgroundExecutorExt, TestEntityExt, apply_seed_to_proptest_config, observe,
@@ -439,8 +437,8 @@ pub use window::{
     DispatchEventResult, DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent,
     Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
     PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
-    TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
-    outline, quad,
+    TooltipId, ViewCopy, Window, WindowControlArea, WindowHandle, WindowId,
+    fallback_prompt_renderer, fill, outline, quad,
 };
 
 pub use window_context::WindowContext;

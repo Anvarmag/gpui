@@ -337,3 +337,36 @@ async fn set_min_size_grows_a_smaller_window_and_allows_shrinking_later(cx: &mut
     )
     .await;
 }
+
+#[test]
+async fn bounds_requests_apply_after_the_current_update(cx: &mut AsyncApp) {
+    let handle = open_window(cx).await;
+    let geometry = |window: &Window| (window.bounds(), window.viewport_size());
+    let requested = size(px(480.), px(320.));
+    change_size(
+        handle,
+        requested,
+        Window::viewport_size,
+        |window| {
+            let before = geometry(window);
+            window.resize(requested);
+            assert_eq!(geometry(window), before);
+        },
+        cx,
+    )
+    .await;
+
+    let requested = Bounds::new(point(px(80.), px(80.)), size(px(520.), px(360.)));
+    change_size(
+        handle,
+        requested.size,
+        |window| window.bounds().size,
+        |window| {
+            let before = geometry(window);
+            window.set_bounds(requested, None);
+            assert_eq!(geometry(window), before);
+        },
+        cx,
+    )
+    .await;
+}

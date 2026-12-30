@@ -5,9 +5,8 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_family = "wasm"))]
 use crate::platform::run_blocking;
 use crate::{
-    PlatformDispatcher, Priority, RunnableVariant, ThreadPriority, TimerQueue,
-    platform::dispatcher::forget_closed,
-    queue::{PriorityQueueReceiver, PriorityQueueSender},
+    BackgroundExecutor, Coalesced, ForegroundSession, PlatformDispatcher, Priority,
+    RunnableVariant, ThreadPriority, TimerQueue, WakeStatus, queue::PriorityQueueSender,
     run_runnable, spawn_background_threads,
 };
 
@@ -15,17 +14,16 @@ use crate::{
 ///
 /// Background tasks run in parallel on a pool of worker threads and timers fire
 /// in real time on a dedicated timer thread, mirroring the production
-/// dispatchers (see `LinuxDispatcher`). Main-thread tasks are queued until the
-/// creating thread drains them via [`Self::run_until_idle`], since there is no
-/// platform run loop pumping them.
+/// dispatchers (see `LinuxDispatcher`). Main-thread tasks belong to a
+/// [`ForegroundSession`] created by [`Self::foreground_session`] and are
+/// queued until the creating thread drains them via [`Self::run_until_idle`],
+/// since there is no platform run loop pumping them.
 ///
 /// Unlike `gpui_scheduler::TestScheduler`, which runs everything on a
 /// single thread with a virtual clock, work dispatched through this dispatcher
 /// executes with production concurrency.
 pub struct ThreadedDispatcher {
     background_sender: PriorityQueueSender<RunnableVariant>,
-    main_sender: PriorityQueueSender<RunnableVariant>,
-    main_receiver: Mutex<PriorityQueueReceiver<RunnableVariant>>,
     timers: Arc<TimerQueue>,
     idle: Arc<IdleTracker>,
     main_thread_id: thread::ThreadId,
@@ -79,7 +77,6 @@ impl ThreadedDispatcher {
     /// Worker and timer threads live for the lifetime of the process; the
     /// dispatcher is expected to be created once and reused.
     pub fn new() -> Self {
-        let (main_sender, main_receiver) = PriorityQueueReceiver::new();
         let idle = Arc::new(IdleTracker::default());
         // Count a firing timer as in-flight before releasing the timer queue
         // lock so follow-up work keeps `run_until_idle` waiting. Lock order is
@@ -102,16 +99,38 @@ impl ThreadedDispatcher {
 
         Self {
             background_sender,
-            main_sender,
-            main_receiver: Mutex::new(main_receiver),
             timers,
             idle,
             main_thread_id: thread::current().id(),
         }
     }
 
-    /// Runs queued main thread tasks and waits until no background or timer
-    /// work is queued, running, or already due.
+    /// Creates an executor for this dispatcher's background workers and timers.
+    ///
+    /// Use [`ForegroundExecutor::background_executor`](crate::ForegroundExecutor::background_executor)
+    /// instead where there is a foreground session, to share its scheduler.
+    pub fn background_executor(self: &Arc<Self>) -> BackgroundExecutor {
+        #[expect(
+            deprecated,
+            reason = "constructs a standalone background executor without a foreground session"
+        )]
+        BackgroundExecutor::new(self.clone())
+    }
+
+    /// Creates a [`ForegroundSession`] bound to this dispatcher's main thread.
+    pub fn foreground_session(self: &Arc<Self>) -> ForegroundSession<Coalesced> {
+        assert!(
+            self.is_main_thread(),
+            "foreground_session must be created on the threaded dispatcher's main thread"
+        );
+        let idle = self.idle.clone();
+        ForegroundSession::with_wake(self.clone(), move || {
+            idle.notify_under_lock();
+        })
+    }
+
+    /// Runs queued main thread tasks in `session` and waits until no background
+    /// or timer work is queued, running, or already due.
     ///
     /// Timers that haven't reached their due time yet are *not* waited for:
     /// the dispatcher runs in real time and cannot skip ahead like the
@@ -119,11 +138,21 @@ impl ThreadedDispatcher {
     /// block for its full real duration. Tasks sleeping on such timers are
     /// considered idle. Must be called on the thread that created this
     /// dispatcher.
-    pub fn run_until_idle(&self) {
-        self.run_until_idle_with(|| self.drain_main_queue());
+    pub fn run_until_idle(&self, session: &ForegroundSession<Coalesced>) {
+        self.run_until_idle_with(session, || {
+            let mut ran_any = false;
+            while session.turn() {
+                ran_any = true;
+            }
+            ran_any
+        });
     }
 
-    pub(crate) fn run_until_idle_with(&self, mut run_turn: impl FnMut() -> bool) {
+    pub(crate) fn run_until_idle_with(
+        &self,
+        session: &ForegroundSession<Coalesced>,
+        mut run_turn: impl FnMut() -> bool,
+    ) {
         assert!(
             self.is_main_thread(),
             "run_until_idle must be called on the threaded dispatcher's main thread"
@@ -146,14 +175,15 @@ impl ThreadedDispatcher {
             }
 
             let mut inflight = self.idle.inflight.lock();
-            // Re-checked under the lock that `dispatch_on_main_thread`
-            // notifies under, so the notification can't be lost.
-            if self.main_queue_has_work() {
-                continue;
+            // Re-checked and re-armed under the lock that the session's `wake`
+            // callback notifies under, so a wake cannot be lost.
+            match session.rearm_wake() {
+                WakeStatus::Rearmed => {}
+                WakeStatus::MoreWork => continue,
             }
             if *inflight == 0 {
-                // Main-thread sends happen before in-flight decrements, and
-                // decrements happen under this lock, so the check above
+                // Main-thread notifications happen before in-flight decrements,
+                // and decrements happen under this lock, so the check above
                 // observed all completed work.
                 return;
             }
@@ -169,47 +199,32 @@ impl ThreadedDispatcher {
     /// This is required when completion can arrive from an external worker that
     /// is not represented in the dispatcher's in-flight count.
     ///
-    /// Readiness is checked before every main-thread runnable, so this returns
+    /// Readiness is checked before every main-thread turn, so this returns
     /// as soon as `ready` observes completion rather than after the queue
     /// drains — deferred work that re-queues itself (idle sweeps, pollers)
     /// must not extend a benchmark's measured interval past the completion it
     /// awaits.
     #[cfg(test)]
-    pub(crate) fn run_until<R>(&self, ready: impl FnMut() -> Option<R>) -> R {
-        self.run_until_with_frames(ready, || false)
+    pub(crate) fn run_until<R>(
+        &self,
+        session: &ForegroundSession<Coalesced>,
+        ready: impl FnMut() -> Option<R>,
+    ) -> R {
+        self.run_until_with_frames(session, ready, || false)
     }
 
-    /// Runs at most one queued main-thread task, returning whether one ran.
+    /// Runs up to the initial queue length of main-thread tasks in `session`.
     ///
-    /// Stepping tasks individually lets callers check completion between polls
-    /// even when work continually re-queues itself.
-    fn run_one_main_task(&self) -> bool {
-        assert!(
-            self.is_main_thread(),
-            "main tasks must run on the main thread"
-        );
-        let runnable = self.main_receiver.lock().try_pop();
-        match runnable {
-            Ok(Some(runnable)) => {
-                run_runnable(runnable);
-                true
-            }
-            Ok(None) | Err(_) => false,
-        }
-    }
-
-    /// Runs up to the initial queue length of main-thread tasks.
-    ///
-    /// Returns whether any ran. This snapshots the count, not task identities:
-    /// newly dispatched higher-priority tasks can overtake the original tasks.
-    pub fn run_ready_main_tasks(&self) -> bool {
-        self.run_ready_main_tasks_with(|| true, || {})
+    /// Returns whether any ran. This snapshots the count, not task identities.
+    pub fn run_ready_main_tasks(&self, session: &ForegroundSession<Coalesced>) -> bool {
+        self.run_ready_main_tasks_with(session, || true, || {})
     }
 
     /// Runs a count-bounded ready turn, checking `should_continue` before every poll.
-    /// Calls `after_poll` after each runnable returns, outside the queue lock.
+    /// Calls `after_poll` after each turn returns.
     pub(crate) fn run_ready_main_tasks_with(
         &self,
+        session: &ForegroundSession<Coalesced>,
         mut should_continue: impl FnMut() -> bool,
         mut after_poll: impl FnMut(),
     ) -> bool {
@@ -217,10 +232,10 @@ impl ThreadedDispatcher {
             self.is_main_thread(),
             "run_ready_main_tasks must be called on the threaded dispatcher's main thread"
         );
-        let pending = self.main_receiver.lock().len();
+        let pending = session.pending_turns();
         let mut ran_any = false;
         for _ in 0..pending {
-            if !should_continue() || !self.run_one_main_task() {
+            if !should_continue() || !session.turn() {
                 break;
             }
             ran_any = true;
@@ -232,6 +247,7 @@ impl ThreadedDispatcher {
     #[cfg(any(test, feature = "bench-support"))]
     pub(crate) fn run_until_with_frames<R>(
         &self,
+        session: &ForegroundSession<Coalesced>,
         mut ready: impl FnMut() -> Option<R>,
         mut dispatch_frames: impl FnMut() -> bool,
     ) -> R {
@@ -243,7 +259,7 @@ impl ThreadedDispatcher {
             if let Some(result) = ready() {
                 return result;
             }
-            let ran_task = self.run_one_main_task();
+            let ran_task = session.turn();
             // A completion poll must not pull an unrelated animation frame
             // into the measured operation.
             if let Some(result) = ready() {
@@ -255,8 +271,9 @@ impl ThreadedDispatcher {
             }
 
             let mut inflight = self.idle.inflight.lock();
-            if self.main_queue_has_work() {
-                continue;
+            match session.rearm_wake() {
+                WakeStatus::Rearmed => {}
+                WakeStatus::MoreWork => continue,
             }
             self.idle.condvar.wait(&mut inflight);
         }
@@ -277,39 +294,15 @@ impl ThreadedDispatcher {
     pub fn debug_state(&self) -> String {
         let inflight = *self.idle.inflight.lock();
         let timers = self.timers.len();
-        let main_queue_has_work = self.main_queue_has_work();
-        format!(
-            "ThreadedDispatcher {{ inflight: {inflight}, pending_timers: {timers}, \
-             main_queue_has_work: {main_queue_has_work} }}"
-        )
+        format!("ThreadedDispatcher {{ inflight: {inflight}, pending_timers: {timers} }}")
     }
 
-    /// Whether no main-thread work is queued, no background or timer
-    /// runnables are queued or running, and no armed timer is due. Timers
+    /// Whether no main-thread work is queued in `session`, no background or
+    /// timer runnables are queued or running, and no armed timer is due. Timers
     /// that aren't due yet are ignored, as in [`Self::run_until_idle`].
     #[cfg(any(test, feature = "bench-support"))]
-    pub(crate) fn is_idle(&self) -> bool {
-        !self.main_queue_has_work() && !self.timers.has_due() && *self.idle.inflight.lock() == 0
-    }
-
-    fn main_queue_has_work(&self) -> bool {
-        !self.main_receiver.lock().is_empty()
-    }
-
-    fn drain_main_queue(&self) -> bool {
-        let mut ran_any = false;
-        loop {
-            // Lock only around the pop so runnables can re-entrantly dispatch
-            // more main-thread work through the sender while they run.
-            let runnable = self.main_receiver.lock().try_pop();
-            match runnable {
-                Ok(Some(runnable)) => {
-                    run_runnable(runnable);
-                    ran_any = true;
-                }
-                Ok(None) | Err(_) => return ran_any,
-            }
-        }
+    pub(crate) fn is_idle(&self, session: &ForegroundSession<Coalesced>) -> bool {
+        !session.has_pending_turns() && !self.timers.has_due() && *self.idle.inflight.lock() == 0
     }
 }
 
@@ -335,13 +328,6 @@ impl PlatformDispatcher for ThreadedDispatcher {
             run_blocking(runnable);
         })
         .detach();
-    }
-
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
-        if forget_closed(self.main_sender.send(priority, runnable)) {
-            // Wake `run_until_idle` if it's waiting for main-thread work.
-            self.idle.notify_under_lock();
-        }
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
@@ -375,14 +361,13 @@ mod tests {
     use futures::FutureExt as _;
 
     use super::*;
-    use crate::ForegroundExecutor;
 
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn spawn_blocking_tracks_work_until_completion_even_after_cancellation() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground = ForegroundExecutor::new(dispatcher.clone());
-        let background = foreground.background_executor();
+        let session = dispatcher.foreground_session();
+        let background = session.executor().background_executor();
         let (started, wait_started) = std::sync::mpsc::channel();
         let (release, wait_release) = std::sync::mpsc::channel();
         let (done, wait_done) = std::sync::mpsc::channel();
@@ -394,44 +379,63 @@ mod tests {
         });
         wait_started.recv_timeout(timeout).unwrap();
         drop(task);
-        assert!(!dispatcher.is_idle());
+        assert!(!dispatcher.is_idle(&session));
         background
             .spawn(async move { release.send(()).unwrap() })
             .detach();
-        dispatcher.run_until_idle();
+        dispatcher.run_until_idle(&session);
         assert_eq!(wait_done.try_recv().unwrap(), 42);
-        assert!(dispatcher.is_idle());
+        assert!(dispatcher.is_idle(&session));
     }
 
     #[test]
     fn is_idle_tracks_queued_work_but_ignores_undue_timers() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground = ForegroundExecutor::new(dispatcher.clone());
-        assert!(dispatcher.is_idle());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
+        assert!(dispatcher.is_idle(&session));
 
         foreground.spawn(async {}).detach();
-        assert!(!dispatcher.is_idle());
-        dispatcher.run_until_idle();
-        assert!(dispatcher.is_idle());
+        assert!(!dispatcher.is_idle(&session));
+        dispatcher.run_until_idle(&session);
+        assert!(dispatcher.is_idle(&session));
 
         let background = foreground.background_executor();
         let timer = background.timer(Duration::from_secs(60));
         assert!(
-            dispatcher.is_idle(),
+            dispatcher.is_idle(&session),
             "a timer that is not due yet should not count as pending work"
         );
         drop(timer);
         dispatcher.cancel_pending_timers();
-        dispatcher.run_until_idle();
-        assert!(dispatcher.is_idle());
+        dispatcher.run_until_idle(&session);
+        assert!(dispatcher.is_idle(&session));
+    }
+
+    #[test]
+    fn delays_too_long_for_the_clock_do_not_panic() {
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
+        let background = foreground.background_executor();
+
+        let mut never = background.timer(Duration::MAX);
+        let soon = background.timer(Duration::from_millis(10));
+        assert!(
+            foreground.block_with_timeout(Duration::MAX, soon).is_ok(),
+            "the block should end when the short timer completes"
+        );
+        assert!((&mut never).now_or_never().is_none());
+        assert_eq!(dispatcher.cancel_pending_timers(), 1);
     }
 
     #[test]
     fn the_longest_timer_stays_pending_until_it_is_canceled() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
         let mut timer = foreground.background_executor().timer(Duration::MAX);
-        assert!(dispatcher.is_idle());
+        assert!(dispatcher.is_idle(&session));
         assert_eq!((&mut timer).now_or_never(), None);
         assert_eq!(dispatcher.cancel_pending_timers(), 1);
         assert_eq!(timer.now_or_never(), Some(()));
@@ -440,7 +444,8 @@ mod tests {
     #[test]
     fn run_ready_main_tasks_does_not_wait_for_background_handoffs() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
         let background = foreground.background_executor();
 
         let (sender, receiver) = futures::channel::oneshot::channel();
@@ -465,18 +470,19 @@ mod tests {
             })
             .detach();
 
-        assert!(dispatcher.run_ready_main_tasks());
+        assert!(dispatcher.run_ready_main_tasks(&session));
         assert!(!completed.load(Ordering::SeqCst));
 
         release.send(()).unwrap();
-        dispatcher.run_until_idle();
+        dispatcher.run_until_idle(&session);
         assert!(completed.load(Ordering::SeqCst));
     }
 
     #[test]
     fn run_until_idle_completes_background_to_main_handoffs() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
         let background = foreground.background_executor();
 
         let (sender, receiver) = futures::channel::oneshot::channel();
@@ -502,14 +508,15 @@ mod tests {
             })
             .detach();
 
-        dispatcher.run_until_idle();
+        dispatcher.run_until_idle(&session);
         assert!(completed.load(Ordering::SeqCst));
     }
 
     #[test]
     fn run_until_waits_for_untracked_external_wakes() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
         let (sender, receiver) = futures::channel::oneshot::channel();
         // The external thread wakes the task only once it is waiting, so
         // `run_until` has to wait for a wake it doesn't track.
@@ -535,7 +542,7 @@ mod tests {
             })
             .detach();
 
-        dispatcher.run_until(|| completed.load(Ordering::SeqCst).then_some(()));
+        dispatcher.run_until(&session, || completed.load(Ordering::SeqCst).then_some(()));
         sender_thread.join().expect("sender thread should finish");
         assert!(completed.load(Ordering::SeqCst));
     }
@@ -545,7 +552,8 @@ mod tests {
         const REQUEUE_LIMIT: usize = 10_000;
 
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
 
         // Mirrors main-thread work that yields and immediately re-queues
         // itself (e.g. an idle-time sweep): the main queue never drains until
@@ -574,7 +582,7 @@ mod tests {
             })
             .detach();
 
-        dispatcher.run_until(|| completed.load(Ordering::SeqCst).then_some(()));
+        dispatcher.run_until(&session, || completed.load(Ordering::SeqCst).then_some(()));
         assert!(
             iterations.load(Ordering::SeqCst) < REQUEUE_LIMIT,
             "run_until should return at readiness instead of draining re-queued main work"
@@ -601,7 +609,8 @@ mod tests {
         const REQUEUE_LIMIT: usize = 10_000;
 
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let session = dispatcher.foreground_session();
+        let foreground = session.executor();
 
         let iterations = Arc::new(AtomicUsize::new(0));
         foreground
@@ -616,16 +625,17 @@ mod tests {
             })
             .detach();
 
-        assert!(dispatcher.run_ready_main_tasks());
+        assert!(dispatcher.run_ready_main_tasks(&session));
         assert_eq!(iterations.load(Ordering::SeqCst), 1);
-        assert!(dispatcher.run_ready_main_tasks());
+        assert!(dispatcher.run_ready_main_tasks(&session));
         assert_eq!(iterations.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn timers_fire_in_real_time() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = ForegroundExecutor::new(dispatcher).background_executor();
+        let session = dispatcher.foreground_session();
+        let background = session.executor().background_executor();
 
         let (fired, fired_receiver) = std::sync::mpsc::channel();
         let timer = background.timer(Duration::from_millis(10));
@@ -644,7 +654,8 @@ mod tests {
     #[test]
     fn cancel_pending_timers_wakes_waiters_without_waiting_for_deadline() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = ForegroundExecutor::new(dispatcher.clone()).background_executor();
+        let session = dispatcher.foreground_session();
+        let background = session.executor().background_executor();
 
         let fired = Arc::new(AtomicBool::new(false));
         let timer = background.timer(Duration::from_secs(10));
@@ -658,9 +669,9 @@ mod tests {
             })
             .detach();
 
-        dispatcher.run_until_idle();
+        dispatcher.run_until_idle(&session);
         assert_eq!(dispatcher.cancel_pending_timers(), 1);
-        dispatcher.run_until_idle();
+        dispatcher.run_until_idle(&session);
 
         assert!(fired.load(Ordering::SeqCst));
         assert_eq!(dispatcher.cancel_pending_timers(), 0);
@@ -669,7 +680,7 @@ mod tests {
     #[test]
     fn dropping_timer_before_expiration_cancels_pending_timer_immediately() {
         let dispatcher = Arc::new(ThreadedDispatcher::new());
-        let background = ForegroundExecutor::new(dispatcher.clone()).background_executor();
+        let background = dispatcher.background_executor();
 
         let mut timers = Vec::new();
         for _ in 0..50 {

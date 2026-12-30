@@ -11,8 +11,8 @@ use crate::{
 /// Runs a scheduled task while recording its profiler timing.
 #[inline(always)]
 pub fn run_runnable(runnable: RunnableVariant) {
-    let location = runnable.metadata().location;
-    let spawned = runnable.metadata().spawned;
+    let location = runnable.metadata().location();
+    let spawned = runnable.metadata().spawned();
     profiler::update_running_task(spawned, location);
     runnable.run();
     profiler::save_task_timing();
@@ -178,7 +178,7 @@ mod tests {
 
     fn make_runnable(action: impl FnOnce() + Send + 'static) -> RunnableVariant {
         let (runnable, task) = gpui_scheduler::RunnableBuilder::new()
-            .metadata(RunnableMeta::new_with_callers_location())
+            .metadata(RunnableMeta::here())
             .spawn(move |_| async move { action() }, |_| {});
         task.detach();
         runnable

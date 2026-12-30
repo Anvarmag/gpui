@@ -340,7 +340,7 @@ impl VsyncWindows {
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
-        signal_at: Option<gpui_scheduler::Instant>,
+        signal_at: Option<gpui::Instant>,
         signal_source: FrameRequestSource,
     ) -> bool {
         self.request_frames_with(worker, signal_at, signal_source, |hwnd| {
@@ -356,7 +356,7 @@ impl VsyncWindows {
     pub(super) fn request_frames_with(
         &self,
         worker: &VsyncWorker,
-        signal_at: Option<gpui_scheduler::Instant>,
+        signal_at: Option<gpui::Instant>,
         signal_source: FrameRequestSource,
         mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
     ) -> bool {
@@ -365,7 +365,7 @@ impl VsyncWindows {
         if worker.is_stopped() {
             return false;
         }
-        let now = signal_at.unwrap_or_else(gpui_scheduler::Instant::now);
+        let now = signal_at.unwrap_or_else(gpui::Instant::now);
         let mut needs_vsync = false;
         let mut frame_waits = false;
         // The compositor keeps its pace while the display is off or locked, so nothing

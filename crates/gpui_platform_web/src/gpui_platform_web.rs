@@ -26,6 +26,8 @@ mod glyph_cache;
 #[cfg(target_family = "wasm")]
 mod http_client;
 #[cfg(any(target_family = "wasm", test))]
+mod idle_timeout;
+#[cfg(any(target_family = "wasm", test))]
 mod ime_mirror;
 #[cfg(target_family = "wasm")]
 mod keyboard;
@@ -45,7 +47,7 @@ mod viewport;
 mod window;
 
 #[cfg(target_family = "wasm")]
-pub use dispatcher::WebDispatcher;
+pub use dispatcher::{WebDispatcher, WebForegroundSession};
 #[cfg(target_family = "wasm")]
 pub use display::WebDisplay;
 #[cfg(target_family = "wasm")]

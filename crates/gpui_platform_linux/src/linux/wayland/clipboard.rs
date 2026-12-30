@@ -715,7 +715,7 @@ impl Clipboard {
 #[cfg(test)]
 mod stalled_source_tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
+    use std::{fs::File, os::unix::net::UnixStream};
 
     #[derive(Default)]
     struct Source {
@@ -799,7 +799,7 @@ mod offer_tests;
 mod tests {
     use super::*;
     use calloop::EventLoop;
-    use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, time::Duration};
+    use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, thread, time::Duration};
 
     #[test]
     fn primary_selection_sends_only_offered_text_formats() {
@@ -1325,5 +1325,42 @@ mod tests {
             stalled_image.read_text_or_image(&connection, &preferences),
             None
         );
+    }
+
+    #[test]
+    fn sending_to_a_receiver_that_is_not_reading_does_not_block_the_event_loop() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut event_loop = EventLoop::<()>::try_new().unwrap();
+        let clipboard = Clipboard::new(connection, event_loop.handle());
+
+        // More than a pipe holds.
+        let bytes = (0..1u32 << 18)
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let (mut read, write) = std::io::pipe().unwrap();
+        let (dispatched, wait_for_dispatch) = mpsc::channel();
+        let receiver = thread::spawn(move || {
+            // The timeout only ends a failing test, by unblocking the event loop.
+            let event_loop_returned = wait_for_dispatch
+                .recv_timeout(Duration::from_secs(10))
+                .is_ok();
+            let mut received = Vec::new();
+            read.read_to_end(&mut received).unwrap();
+            (event_loop_returned, received)
+        });
+
+        clipboard.send_bytes(write.into(), bytes.clone());
+        event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+        dispatched.send(()).ok();
+        while !receiver.is_finished() {
+            event_loop
+                .dispatch(Duration::from_millis(10), &mut ())
+                .unwrap();
+        }
+
+        let (event_loop_returned, received) = receiver.join().unwrap();
+        assert!(event_loop_returned, "the write blocked the event loop");
+        assert!(received == bytes, "received {} bytes", received.len());
     }
 }

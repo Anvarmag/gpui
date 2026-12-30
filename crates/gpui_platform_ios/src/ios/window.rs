@@ -788,11 +788,28 @@ impl IosWindowState {
             .with(|callback| callback(visibility));
     }
 
+    /// UIKit can lay out the view while GPUI is updating a window, so this
+    /// delivers after that update completes.
+    fn report_display_change(&self) {
+        let Some(platform) = self.platform.upgrade() else {
+            return;
+        };
+        let window = self.view.ivars().0.borrow().clone();
+        platform
+            .foreground_executor
+            .spawn(async move {
+                if let Some(window) = window.upgrade() {
+                    window.callbacks.display_changed.with(|callback| callback());
+                }
+            })
+            .detach();
+    }
+
     fn handle_layout_change(&self) {
         let view_bounds = self.view.bounds();
         let display = IosDisplay::from_screen(self.window.screen());
         if self.display_id.replace(display.id()) != display.id() {
-            self.callbacks.display_changed.with(|callback| callback());
+            self.report_display_change();
         }
         let scale = display.scale() as f64;
 

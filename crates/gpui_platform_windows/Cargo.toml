@@ -44,7 +44,6 @@ log.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 raw-window-handle.workspace = true
-gpui_scheduler.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 unicode-bidi.workspace = true
@@ -88,6 +87,7 @@ windows-numerics = "0.3"
 windows-registry.workspace = true
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
 # The native window tests link TaskDialogIndirect, which requires Common Controls v6.
 gpui_platform_windows = { path = ".", default-features = false, features = ["windows-manifest"] }
 image = { workspace = true, features = ["bmp", "png"] }

@@ -272,7 +272,8 @@ impl<'a, T: 'static> Context<'a, T> {
     }
 
     /// Run something using this entity and cx, when the returned struct is dropped.
-    /// If it is dropped while the app is being updated, the callback runs after that update.
+    /// If the app is being read or updated at that point, it runs from the foreground
+    /// executor instead. It doesn't run if the entity was released or the app is quitting.
     pub fn on_drop<F: FnOnce(&mut T, &mut Context<T>) + 'static>(
         &self,
         f: F,

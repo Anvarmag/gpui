@@ -43,3 +43,11 @@ async fn timers_never_fire_early(cx: &mut AsyncApp) {
     .await;
     assert!(longest.now_or_never().is_none());
 }
+
+#[test]
+async fn a_timer_too_long_for_the_clock_stays_pending(cx: &mut AsyncApp) {
+    let executor = cx.background_executor().clone();
+    let never = executor.timer(Duration::MAX);
+    executor.timer(Duration::from_millis(100)).await;
+    assert!(never.now_or_never().is_none());
+}

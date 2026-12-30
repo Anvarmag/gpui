@@ -3080,7 +3080,9 @@ impl App {
             let callback = self.missing_glyph_callback.clone();
             self.spawn(async move |cx| {
                 while let Ok(missing_glyphs) = receiver.recv().await {
-                    cx.update(|cx| callback.invoke(&missing_glyphs, cx));
+                    // The app can be released before the last report arrives.
+                    cx.try_update(|cx| callback.invoke(&missing_glyphs, cx))
+                        .ok();
                 }
             })
             .detach();
@@ -6031,7 +6033,7 @@ mod test {
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
         let restart_path = PathBuf::from("updated-app");
         let runtime = crate::test::new_runtime(0);
-        let platform = crate::platform::TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = crate::platform::TestPlatform::new(runtime.driver().foreground().into());
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(arguments.clone())
             .run_embedded(|_| {});
@@ -6053,7 +6055,7 @@ mod test {
     #[test]
     fn test_restart_arguments_can_be_set_after_launch() {
         let runtime = crate::test::new_runtime(0);
-        let platform = crate::platform::TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = crate::platform::TestPlatform::new(runtime.driver().foreground().into());
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(vec![OsString::from("--launch-argument")])
             .run_embedded(|_| {});
@@ -6146,6 +6148,21 @@ mod test {
         assert_eq!(&*window_events.borrow(), &[Some(remaining)]);
         cx.run_until_parked();
         assert_eq!(window_events.take(), [Some(remaining)]);
+    }
+
+    #[gpui::test]
+    fn missing_glyphs_reported_as_the_app_is_released_are_skipped(cx: &mut TestAppContext) {
+        let platform = crate::platform::TestPlatform::new(cx.foreground_executor().clone());
+        let app = crate::Application::with_platform(platform).run_embedded(|_| {});
+        app.update(|cx| {
+            cx.on_missing_glyphs(|_, _| panic!("the app was released"))
+                .detach();
+        });
+        cx.run_until_parked();
+        app.text_system()
+            .report_missing_glyphs_in_test(vec![missing_glyph("late")]);
+        drop(app);
+        cx.run_until_parked();
     }
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {
