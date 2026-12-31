@@ -428,12 +428,16 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         if scratch.text.capacity() <= MAX_KEPT_SCRATCH {
             LINE_SCRATCH.set(scratch);
         }
-        state.report_missing_glyphs(text, &runs, &layout);
+        let report = state.missing_glyph_report(text, &runs, &layout);
         if has_new_text
             // Threads that lay out lines at the same time don't wait for each other.
             && let Some(mut batches) = state.glyph_batches.try_lock()
         {
             batches.add_line(&layout);
+        }
+        drop(state);
+        if let Some((sink, missing_glyphs)) = report {
+            sink.report(missing_glyphs);
         }
         layout
     }
@@ -452,12 +456,16 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 }
 
 impl DirectWriteState {
-    /// Reports the graphemes of `layout` that fell back to the `.notdef` glyph, which DirectWrite
-    /// shapes once no font in the fallback chain covers a character.
-    fn report_missing_glyphs(&self, text: &str, font_runs: &[FontRun], layout: &LineLayout) {
-        let Some(sink) = &self.missing_glyph_sink else {
-            return;
-        };
+    /// The graphemes of `layout` that fell back to the `.notdef` glyph, which DirectWrite shapes
+    /// once no font in the fallback chain covers a character, and the sink to report them to after
+    /// unlocking this state. `None` if there is nothing to report.
+    fn missing_glyph_report(
+        &self,
+        text: &str,
+        font_runs: &[FontRun],
+        layout: &LineLayout,
+    ) -> Option<(Arc<dyn MissingGlyphSink>, Vec<MissingGlyph>)> {
+        let sink = self.missing_glyph_sink.as_ref()?;
         let missing_text_indices = layout
             .runs
             .iter()
@@ -468,9 +476,7 @@ impl DirectWriteState {
             MissingGlyph::for_text_indices(text, font_runs, missing_text_indices, |font_id| {
                 self.fallback_font_class(font_id)
             });
-        if !missing_glyphs.is_empty() {
-            sink.report(missing_glyphs);
-        }
+        (!missing_glyphs.is_empty()).then(|| (sink.clone(), missing_glyphs))
     }
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {

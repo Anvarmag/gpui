@@ -2505,6 +2505,17 @@ impl X11WindowStatePtr {
         self.state.borrow_mut().composed_text.keep();
     }
 
+    pub(crate) fn keep_composed_text_on_press(&self, pressed_at: xproto::Timestamp) {
+        self.state
+            .borrow_mut()
+            .composed_text
+            .keep_on_press(pressed_at);
+    }
+
+    pub(crate) fn ime_key_returned(&self, key_time: xproto::Timestamp) {
+        self.state.borrow_mut().composed_text.key_returned(key_time);
+    }
+
     /// Ends a composition in a window that loses the keyboard. The cursor goes behind its text,
     /// which can have it in front, as in the Pinyin of fcitx 5.
     pub(crate) fn commit_composed_text(&self) {

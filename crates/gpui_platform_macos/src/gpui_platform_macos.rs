@@ -84,7 +84,7 @@ impl NSStringExt for *mut AnyObject {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct NSRange {
     location: NSUInteger,
     length: NSUInteger,

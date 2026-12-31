@@ -33,6 +33,7 @@ pub(crate) enum Edit {
 struct Client {
     edits: mpsc::UnboundedSender<Edit>,
     marked: Rc<RefCell<Option<MarkedText>>>,
+    adjusted_text: Option<(Range<usize>, String)>,
 }
 
 struct MarkedText {
@@ -116,6 +117,10 @@ impl InputHandler for Client {
         _: &mut Window,
         _: &mut App,
     ) -> Option<String> {
+        if let Some((adjusted_range, text)) = &self.adjusted_text {
+            *adjusted = Some(adjusted_range.clone());
+            return Some(text.clone());
+        }
         let marked = self.marked.borrow();
         let mark = marked.as_ref()?;
         if range.start >= mark.range.end || range.end <= mark.range.start {
@@ -177,6 +182,13 @@ impl Render for TextField {
 pub(crate) async fn field(
     cx: &mut AsyncApp,
 ) -> (gpui::WindowHandle<TextField>, mpsc::UnboundedReceiver<Edit>) {
+    field_with_adjusted_text(cx, None).await
+}
+
+async fn field_with_adjusted_text(
+    cx: &mut AsyncApp,
+    adjusted_text: Option<(Range<usize>, String)>,
+) -> (gpui::WindowHandle<TextField>, mpsc::UnboundedReceiver<Edit>) {
     let (edits, received) = mpsc::unbounded();
     let handle = input_window(cx, move |focus| TextField {
         focus,
@@ -184,6 +196,7 @@ pub(crate) async fn field(
         client: Client {
             edits,
             marked: Rc::default(),
+            adjusted_text,
         },
     })
     .await;
@@ -199,6 +212,7 @@ async fn composition_follows_focus_when_a_commit_redraws_the_window(cx: &mut Asy
             field.after_commit = Some(AfterCommit::Focus(Client {
                 edits,
                 marked: Rc::default(),
+                adjusted_text: None,
             }));
         })
         .unwrap();
@@ -356,6 +370,7 @@ async fn a_composition_ends_with_its_field_or_text(cx: &mut AsyncApp) {
             field.client = Client {
                 edits,
                 marked: Rc::default(),
+                adjusted_text: None,
             };
             field.focus = cx.focus_handle();
             field.focus.focus(window, cx);
@@ -369,4 +384,52 @@ async fn a_composition_ends_with_its_field_or_text(cx: &mut AsyncApp) {
 
     driver::press_key(handle, 14, "e", none, cx).await;
     assert_eq!(INPUT_CONTEXT_CALLS.take(), ["handle key"]);
+}
+
+#[test]
+async fn attributed_substring_handles_null_actual_range_and_overflow(cx: &mut AsyncApp) {
+    let (handle, _edits) = field_with_adjusted_text(cx, Some((1..4, "ell".into()))).await;
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    autoreleasepool(|_| {
+        // SAFETY: GPUI's NSView implements this NSTextInputClient method, and
+        // AppKit documents `actualRange` as nullable.
+        let substring: Option<Retained<NSAttributedString>> = unsafe {
+            msg_send![
+                &*view,
+                attributedSubstringForProposedRange: NSRange::new(0, 5),
+                actualRange: std::ptr::null_mut::<NSRange>()
+            ]
+        };
+        let substring = substring.expect("expected attributed substring");
+        assert_eq!(substring.string().to_string(), "ell");
+
+        let mut actual_range = NSRange::new(0, 0);
+        // SAFETY: GPUI's NSView implements this NSTextInputClient method, and
+        // `actual_range` outlives the synchronous call.
+        let substring: Option<Retained<NSAttributedString>> = unsafe {
+            msg_send![
+                &*view,
+                attributedSubstringForProposedRange: NSRange::new(0, 5),
+                actualRange: &mut actual_range
+            ]
+        };
+        let substring = substring.expect("expected attributed substring");
+        assert_eq!(substring.string().to_string(), "ell");
+        assert_eq!(actual_range, NSRange::new(1, 3));
+
+        let mut untouched_range = NSRange::new(99, 7);
+        // SAFETY: GPUI's NSView implements this NSTextInputClient method, and
+        // `untouched_range` outlives the synchronous call.
+        let overflow: Option<Retained<NSAttributedString>> = unsafe {
+            msg_send![
+                &*view,
+                attributedSubstringForProposedRange: NSRange::new(usize::MAX, 1),
+                actualRange: &mut untouched_range
+            ]
+        };
+        assert!(overflow.is_none());
+        assert_eq!(untouched_range, NSRange::new(99, 7));
+    });
 }

@@ -21,6 +21,8 @@ pub(crate) use compound_text::rewrite_message;
 pub(crate) use display::*;
 pub(crate) use event::*;
 #[cfg(test)]
+pub(crate) use ime_text::ComposedText;
+#[cfg(test)]
 pub(crate) use input_order::{
     ANSWER_LIMIT, HANG_LIMIT, WAITING_HANG_LIMIT, answer_limit_for_tests,
 };

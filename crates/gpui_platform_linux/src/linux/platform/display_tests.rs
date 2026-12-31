@@ -29,6 +29,8 @@ mod candidate_window;
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
+#[cfg(feature = "wayland")]
+mod key_repeat;
 #[cfg(feature = "x11")]
 mod screen_cover;
 #[cfg(feature = "wayland")]
@@ -579,6 +581,11 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     #[cfg(feature = "x11")]
     if compositor == "X11" {
         contents::check(cx).await;
+    }
+    #[cfg(feature = "wayland")]
+    if compositor == "Wayland" {
+        // Another open window would take the focus in between, and its Leave ends the repeat.
+        key_repeat::check(cx).await;
     }
     compose::check(cx).await;
     check_shifted_digit_bindings(cx).await;
@@ -2680,33 +2687,43 @@ async fn press_keys<V: gpui::Render + 'static>(
     cx: &mut AsyncApp,
 ) {
     let status = if cx.update(|cx| cx.compositor_name() == "Wayland") {
-        // A headless seat can have no keyboard until wtype creates one. Its
-        // stdin command blocks after uploading the keymap. Close the pipe to
-        // send keys only once the compositor has focused our window.
-        let mut keyboard = Command::new("wtype")
-            .arg("-")
-            .args(keys.iter().flat_map(|key| wtype_args(key)))
-            .stdin(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let brings_focus = activation_changes_to(handle, true, cx).await.unwrap();
-        drop(keyboard.stdin.take());
-        let status = keyboard.status().await;
-        if brings_focus {
-            // The seat loses its keyboard with wtype. The next keys would be lost
-            // too if they were sent while the window still counts as active.
-            activation_changes_to(handle, false, cx).await.ok();
-        }
-        status
+        let args: Vec<_> = keys.iter().flat_map(|key| wtype_args(key)).collect();
+        send_wayland_keys(handle, &args, cx).await
     } else {
         Command::new("xdotool")
             .args(["windowfocus", &x11_window(handle, cx), "key"])
             .args(keys)
             .status()
             .await
+            .unwrap()
     };
-    assert!(status.unwrap().success());
+    assert!(status.success());
+}
+
+async fn send_wayland_keys<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    args: &[&str],
+    cx: &mut AsyncApp,
+) -> std::process::ExitStatus {
+    // A headless seat can have no keyboard until wtype creates one. Its
+    // stdin command blocks after uploading the keymap. Close the pipe to
+    // send keys only once the compositor has focused our window.
+    let mut keyboard = Command::new("wtype")
+        .arg("-")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let brings_focus = activation_changes_to(handle, true, cx).await.unwrap();
+    drop(keyboard.stdin.take());
+    let status = keyboard.status().await.unwrap();
+    if brings_focus {
+        // The seat loses its keyboard with wtype. The next keys would be lost
+        // too if they were sent while the window still counts as active.
+        activation_changes_to(handle, false, cx).await.ok();
+    }
+    status
 }
 
 #[cfg(feature = "x11")]

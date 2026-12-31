@@ -2665,7 +2665,7 @@ impl X11Client {
                 // The wheel presses buttons too, but scrolling leaves a composition in place.
                 if matches!(button_or_scroll, Some(ButtonOrScroll::Button(_))) {
                     drop(state);
-                    self.end_composition_on_press(&window);
+                    self.end_composition_on_press(&window, event.time);
                     state = self.0.borrow_mut();
                 }
                 match button_or_scroll {
@@ -2968,7 +2968,7 @@ impl X11Client {
                 }
                 let window = self.get_window(target)?;
                 if tapped {
-                    self.end_composition_on_press(&window);
+                    self.end_composition_on_press(&window, event.time);
                 }
                 window.handle_input(PlatformInput::Touch(touch));
             }
@@ -3211,6 +3211,11 @@ impl X11Client {
                         .input_order
                         .answered(key, Instant::now());
                 }
+                if let Event::KeyPress(key) = &event
+                    && let Some(window) = self.get_window(key.event)
+                {
+                    window.ime_key_returned(key.time);
+                }
                 self.handle_event(event);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
@@ -3252,7 +3257,7 @@ impl X11Client {
 
     /// Leaves the composed text where it is, before a press of a button or a tap takes the cursor
     /// elsewhere.
-    fn end_composition_on_press(&self, window: &X11WindowStatePtr) {
+    fn end_composition_on_press(&self, window: &X11WindowStatePtr, pressed_at: xproto::Timestamp) {
         let mut state = self.0.borrow_mut();
         if let Some(compose_state) = state.compose_state.as_mut() {
             compose_state.reset();
@@ -3263,6 +3268,7 @@ impl X11Client {
             self.reset_ime();
             // A popup gets a click, but the text is in the window with the keyboard focus.
             if let Some(window) = xim_window.and_then(|id| self.get_window(id)) {
+                window.keep_composed_text_on_press(pressed_at);
                 window.handle_ime(ImeInput::UnmarkText);
             }
         } else if let Some(text) = state.pre_edit_text.take() {
@@ -3409,7 +3415,7 @@ impl X11Client {
             state.composing = !text.is_empty();
         }
         drop(state);
-        window.handle_ime(ImeInput::SetMarkedText(text, caret));
+        window.handle_ime(ImeInput::from_preedit(text, caret));
         // An element can take the finished text only.
         let is_marked = window.is_marked();
 

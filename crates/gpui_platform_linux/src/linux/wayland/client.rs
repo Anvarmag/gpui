@@ -1590,10 +1590,15 @@ impl WaylandClientStatePtr {
         {
             state.mouse_focused_window = Some(window);
         }
-        if let Some(window) = state.keyboard_focused_window.take()
-            && !window.ptr_eq(&closed_window)
-        {
-            state.keyboard_focused_window = Some(window);
+        if let Some(window) = state.keyboard_focused_window.take() {
+            if window.ptr_eq(&closed_window) {
+                // The Leave for this window is lost if the seat's capabilities changed and its
+                // keyboard was replaced. The repeat would then reach the next focused window.
+                state.repeat.current_id += 1;
+                state.repeat.composed = None;
+            } else {
+                state.keyboard_focused_window = Some(window);
+            }
         }
         if let Some(window) = state.hidden_focused_window.take()
             && !window.ptr_eq(&closed_window)
@@ -3843,7 +3848,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     (None, None) => {}
                 }
                 if let Some((text, range)) = pending.preedit {
-                    window.handle_ime(ImeInput::SetMarkedText(text, range));
+                    window.handle_ime(ImeInput::from_preedit(text, range));
                 } else if !committed {
                     window.handle_ime(ImeInput::DeleteText);
                 }

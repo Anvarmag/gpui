@@ -1448,16 +1448,10 @@ impl PlatformTextSystem for CosmicTextSystem {
             };
         };
         let layout = state.layout_line(text, font_size, &runs);
-        if let Some(sink) = state.missing_glyph_sink.clone() {
-            let indices = layout
-                .runs
-                .iter()
-                .flat_map(|run| &run.glyphs)
-                .filter(|glyph| glyph.id == GlyphId(0))
-                .map(|glyph| glyph.index);
-            let missing = state.missing_glyphs(text, &runs, indices);
-            drop(state);
-            sink.report(missing);
+        let report = state.missing_glyph_report(text, &runs, &layout);
+        drop(state);
+        if let Some((sink, missing_glyphs)) = report {
+            sink.report(missing_glyphs);
         }
         layout
     }
@@ -3505,6 +3499,25 @@ impl CosmicTextSystemState {
             }
         }
         nearest
+    }
+
+    /// The graphemes of `layout` that no font covers, which are shaped as the `.notdef` glyph, and
+    /// the sink to report them to after unlocking this state. `None` if there is nothing to report.
+    fn missing_glyph_report(
+        &self,
+        text: &str,
+        font_runs: &[FontRun],
+        layout: &LineLayout,
+    ) -> Option<(Arc<dyn MissingGlyphSink>, Vec<MissingGlyph>)> {
+        let sink = self.missing_glyph_sink.as_ref()?;
+        let missing_text_indices = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .filter(|glyph| glyph.id == GlyphId(0))
+            .map(|glyph| glyph.index);
+        let missing_glyphs = self.missing_glyphs(text, font_runs, missing_text_indices);
+        (!missing_glyphs.is_empty()).then(|| (sink.clone(), missing_glyphs))
     }
 
     fn missing_glyphs(

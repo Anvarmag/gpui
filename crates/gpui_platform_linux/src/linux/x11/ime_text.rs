@@ -1,30 +1,35 @@
 //! The text that an input method composes in a window.
 use crate::linux::ImeInput;
+use x11rb::protocol::xproto;
 
 #[derive(Default)]
-pub(super) struct ComposedText {
+pub(crate) struct ComposedText {
     shown: String,
     /// The text of a composition that has ended without the input method. IBus and fcitx 4 still
     /// send that text when they are reset.
     kept: Option<String>,
+    kept_at: Option<xproto::Timestamp>,
 }
 
 impl ComposedText {
     /// Call this for everything that the window gets from the input method. Returns whether the
     /// window already has the text.
-    pub(super) fn is_copy(&mut self, input: &ImeInput) -> bool {
+    pub(crate) fn is_copy(&mut self, input: &ImeInput) -> bool {
         match input {
             ImeInput::SetMarkedText(text, _) => {
                 self.shown.clone_from(text);
                 // A key can start the next composition before IBus sends the kept text. A
                 // composition that gets to the same text commits it itself.
-                if self.kept.as_ref() == Some(text) {
+                if (!text.is_empty() && self.kept_at.is_some()) || self.kept.as_ref() == Some(text)
+                {
                     self.kept = None;
+                    self.kept_at = None;
                 }
             }
             ImeInput::UnmarkText => self.keep(),
             ImeInput::InsertText(text) => {
                 self.shown.clear();
+                self.kept_at = None;
                 return self.kept.take().as_ref() == Some(text);
             }
             _ => self.shown.clear(),
@@ -37,6 +42,29 @@ impl ComposedText {
     pub(super) fn keep(&mut self) {
         if let Some(shown) = self.take_shown() {
             self.kept = Some(shown);
+            self.kept_at = None;
+        }
+    }
+
+    /// Ends the composition in the pressed window, which keeps its text.
+    pub(crate) fn keep_on_press(&mut self, pressed_at: xproto::Timestamp) {
+        if let Some(shown) = self.take_shown() {
+            self.kept = Some(shown);
+            self.kept_at = Some(pressed_at);
+        }
+    }
+
+    /// The input method answers in order. Once it returns a key from after the
+    /// press, it has nothing left to say about the reset.
+    pub(crate) fn key_returned(&mut self, key_time: xproto::Timestamp) {
+        if let Some(pressed_at) = self.kept_at
+            // IBus sends keys that an engine makes up without a time.
+            && key_time != x11rb::CURRENT_TIME
+            // Server time wraps around every 49 days.
+            && key_time.wrapping_sub(pressed_at).cast_signed() > 0
+        {
+            self.kept = None;
+            self.kept_at = None;
         }
     }
 
@@ -44,6 +72,7 @@ impl ComposedText {
     pub(super) fn commit(&mut self) -> Option<String> {
         let shown = self.take_shown()?;
         self.kept = Some(shown.clone());
+        self.kept_at = None;
         Some(shown)
     }
 
