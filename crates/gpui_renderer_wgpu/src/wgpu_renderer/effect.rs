@@ -221,6 +221,16 @@ fn last_draws(steps: &[EffectStep]) -> usize {
     start
 }
 
+/// Whether `effect` can begin the pass that clears the frame: it reads nothing of the frame and draws to it last.
+pub(super) fn can_lead(effect: &BackdropEffect) -> bool {
+    let (offscreen, draws) = effect.steps.split_at(last_draws(&effect.steps));
+    !effect.steps.iter().any(EffectStep::reads_frame)
+        && !draws.is_empty()
+        && offscreen
+            .iter()
+            .all(|step| step.target() != EffectTarget::Frame)
+}
+
 /// The state of one effect while a group of effects runs.
 pub(super) struct Run<'a> {
     placed: &'a PlacedEffect,
@@ -461,12 +471,40 @@ impl Effects {
         self.images.clear();
     }
 
-    /// Runs effects that don't overlap, up to their last draws. Steps of the same kind share a pass.
+    /// Whether only draws are left of `effects` that read nothing of the frame, so that they can join the pass
+    /// that is open.
+    pub(super) fn can_draw_in_pass(&self, effects: &[&PlacedEffect]) -> bool {
+        effects.iter().all(|placed| {
+            let steps = &placed.effect.steps;
+            let first = if placed.effect.textures.is_empty() {
+                Some(0)
+            } else {
+                self.pool.filtered_first(placed)
+            };
+            first.is_some_and(|first| {
+                steps[first..]
+                    .iter()
+                    .all(|step| step.target() == EffectTarget::Frame && !step.reads_frame())
+                    && steps
+                        .iter()
+                        .flat_map(EffectStep::bindings)
+                        .all(|binding| match binding {
+                            EffectBinding::Image(image) => {
+                                self.images.contains_key(&Rc::as_ptr(image))
+                            }
+                            _ => true,
+                        })
+            })
+        })
+    }
+
+    /// Runs effects that don't overlap, up to their last draws. Steps of the same kind share a pass. Effects that
+    /// [`Self::can_draw_in_pass`] need no encoder.
     pub(super) fn run<'a>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
         frame: &Frame<'_>,
         group: &[&'a PlacedEffect],
         staging: &mut StagingPool,
@@ -482,7 +520,7 @@ impl Effects {
                 .prepare(
                     device,
                     queue,
-                    encoder,
+                    encoder.as_deref_mut(),
                     frame.formats,
                     &effect.textures,
                     None,
@@ -511,6 +549,9 @@ impl Effects {
                 Err(error) => log::error!("skipping a backdrop effect: {error:#}"),
             }
         }
+        let Some(encoder) = encoder else {
+            return Ok(runs);
+        };
         // Pre-stage every uniform/storage buffer for the active steps of this group and copy
         // them directly on `encoder` before any compute or render pass reads them.
         for run in &mut runs {
@@ -726,7 +767,7 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
         formats: SceneFormats,
         textures: &[EffectTexture],
         image: Option<EffectTexture>,
@@ -740,7 +781,9 @@ impl Effects {
             for binding in step.bindings() {
                 match binding {
                     EffectBinding::Image(image) => {
-                        self.prepare_image(device, queue, encoder, formats, image)?;
+                        if let Some(encoder) = encoder.as_deref_mut() {
+                            self.prepare_image(device, queue, encoder, formats, image)?;
+                        }
                     }
                     EffectBinding::Uniform(values) => anyhow::ensure!(
                         size_of_val(&**values) as u64 <= max_uniform,
@@ -1001,7 +1044,7 @@ impl Effects {
                 let pipelines = self.prepare(
                     device,
                     queue,
-                    encoder,
+                    Some(encoder),
                     formats,
                     textures,
                     Some(description),
@@ -2254,7 +2297,7 @@ mod tests {
             let prepared = renderer.core.effects.prepare(
                 device,
                 &renderer.context.queue,
-                &mut device.create_command_encoder(&Default::default()),
+                Some(&mut device.create_command_encoder(&Default::default())),
                 renderer.core.scene_formats(),
                 &[image.texture],
                 None,
@@ -3035,6 +3078,101 @@ mod tests {
         let image = second.render_scene_to_image(&scene, size())?;
         assert_eq!(pixel(&image, 32, 32), GREEN);
         assert_eq!((compiled(&first), compiled(&second)), (1, 1));
+        Ok(())
+    }
+
+    fn render_counted(
+        renderer: &mut WgpuHeadlessRenderer,
+        scene: &Scene,
+        expected: usize,
+    ) -> anyhow::Result<gpui::BgraImage> {
+        struct Passes(usize);
+        impl FrameQueries for Passes {
+            fn timestamp_writes(&mut self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+                None
+            }
+            fn pass_began(&mut self, _: &mut wgpu::RenderPass<'_>) {
+                self.0 += 1;
+            }
+            fn pass_ending(&mut self, _: &mut wgpu::RenderPass<'_>) {}
+        }
+        renderer.ensure_render_target(size())?;
+        let target = renderer.render_target.as_ref().unwrap();
+        let mut passes = Passes(0);
+        renderer.core.render_frame(
+            scene,
+            &target.texture,
+            &target.view,
+            size(),
+            wgpu::Color::TRANSPARENT,
+            Some(&mut passes),
+        )?;
+        assert_eq!(passes.0, expected);
+        renderer.read_image()
+    }
+
+    #[test]
+    fn an_effect_that_starts_the_frame_joins_the_clear() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let area = [0., 0., 48., 64.];
+        let image = || test_effects::image_over(test_effects::green_image(), area, SIZE);
+        let mut offscreen = test_effects::channel_rotation(area, SIZE);
+        for step in &mut offscreen.steps {
+            if let EffectStep::Compute { bindings, .. } | EffectStep::Draw { bindings, .. } = step {
+                for binding in bindings {
+                    if matches!(binding, EffectBinding::Frame | EffectBinding::FramePixel) {
+                        *binding = EffectBinding::Image(test_effects::green_image());
+                    }
+                }
+            }
+        }
+        let reads = test_effects::inversion(area, SIZE);
+        for (effect, passes) in [(image(), 1), (offscreen, 1), (reads, 2)] {
+            let build = |behind: bool| {
+                let mut scene = Scene::default();
+                if behind {
+                    scene.insert_primitive(quad(0., 0., 64., 64., gpui::transparent_black()));
+                }
+                let (textures, steps) = (effect.textures.clone(), effect.steps.clone());
+                let bounds = effect.bounds;
+                let effect = BackdropEffect {
+                    bounds,
+                    textures,
+                    steps,
+                };
+                paint(&mut scene, effect, 64.);
+                scene.insert_primitive(quad(40., 0., 16., 64., gpui::red()));
+                scene.finish();
+                scene
+            };
+            let shown = render_counted(&mut renderer, &build(false), passes)?;
+            let mut fresh = WgpuHeadlessRenderer::new()?;
+            let expected = render_counted(&mut fresh, &build(true), 2)?;
+            assert!(shown.pixels() == expected.pixels());
+            assert_eq!(pixel(&shown, 60, 16), [0; 4]);
+            assert_eq!(pixel(&shown, 52, 16), RED);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_draws_keep_the_pass_between_quads() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let program = test_effects::generated("color");
+        let fill = || test_effects::generated_fill(&program, 0..2, SIZE);
+        renderer.render_scene_to_image(&scene_of(fill()), size())?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(&mut scene, fill(), 48.);
+        scene.insert_primitive(quad(8., 0., 20., 64., gpui::red()));
+        paint(&mut scene, fill(), 16.);
+        scene.insert_primitive(quad(32., 0., 8., 64., gpui::red()));
+        scene.finish();
+        let image = render_counted(&mut renderer, &scene, 1)?;
+        assert_eq!(
+            [12, 24, 36, 44, 56].map(|x| pixel(&image, x, 32)),
+            [GREEN, RED, RED, GREEN, RED],
+        );
         Ok(())
     }
 

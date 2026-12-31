@@ -2842,14 +2842,19 @@ impl WgpuRendererCore {
         frame: &effect::Frame<'_>,
         depth_view: &wgpu::TextureView,
         group: &[&gpui::PlacedEffect],
+        load: wgpu::LoadOp<wgpu::Color>,
         depth: DepthUse,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<wgpu::RenderPass<'a>> {
         let (device, queue) = (&self.resources.device, &self.resources.queue);
-        let runs =
-            self.effects
-                .run(device, queue, encoder, frame, group, &mut self.staging_pool)?;
-        let load = wgpu::LoadOp::Load;
+        let runs = self.effects.run(
+            device,
+            queue,
+            Some(encoder),
+            frame,
+            group,
+            &mut self.staging_pool,
+        )?;
         let mut pass = begin_scene_pass(
             encoder, frame.view, depth_view, frame.size, load, depth, queries,
         );
@@ -3291,9 +3296,44 @@ impl WgpuRendererCore {
                 DepthUse::Discard
             };
             self.depth_zero = keeps_depth && is_partial;
-            let mut pass = begin_scene_pass(
-                encoder, frame_view, depth_view, size, color_load, depth, queries,
-            );
+            let mut batches = scene.batches().peekable();
+            let leading = match batches.peek() {
+                Some(PrimitiveBatch::Customs(range))
+                    if !is_partial && first_effect_end == Some(0) && range.len() == 1 =>
+                {
+                    let custom = &scene.customs[range.start];
+                    custom
+                        .effect()
+                        .filter(|placed| runs_effect(custom) && effect::can_lead(&placed.effect))
+                }
+                _ => None,
+            };
+            let mut pass = if let Some(placed) = leading {
+                batches.next();
+                painted = effect_quads.next().unwrap_or(scene.quads.len());
+                let frame = effect::Frame {
+                    texture: frame_texture,
+                    view: frame_view,
+                    formats: self.scene_formats(),
+                    size,
+                    parts,
+                };
+                let mut pass = self.begin_scene_pass_with_effects(
+                    encoder,
+                    &frame,
+                    depth_view,
+                    &[placed],
+                    color_load,
+                    depth,
+                    queries,
+                )?;
+                pass.set_scissor_rect(0, 0, size.width.0 as u32, size.height.0 as u32);
+                pass
+            } else {
+                begin_scene_pass(
+                    encoder, frame_view, depth_view, size, color_load, depth, queries,
+                )
+            };
             let viewport = (size.width.0 as f32, size.height.0 as f32);
             let mut state = RenderPassState::new();
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
@@ -3349,7 +3389,7 @@ impl WgpuRendererCore {
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             // Every batch goes into each part before the next one does.
-            for batch in scene.batches() {
+            for batch in batches {
                 if let PrimitiveBatch::Customs(range) = batch {
                     let custom_depth = quad_depth(quad_cursor, depth_scale);
                     let mut ran_non_effect = false;
@@ -3371,11 +3411,8 @@ impl WgpuRendererCore {
                             ran_non_effect = true;
                             continue;
                         }
-                        self.reset_depth(&mut pass, depth, parts, size, &mut state);
-                        end_scene_pass(pass, queries);
-                        depth = depth.zeroed();
                         let start = painted;
-                        let mut effects = Vec::with_capacity(run.len());
+                        let mut effects = SmallVec::<[_; 4]>::with_capacity(run.len());
                         for custom in run {
                             effects.extend(custom.effect());
                             painted = effect_quads.next().unwrap_or(scene.quads.len());
@@ -3387,18 +3424,40 @@ impl WgpuRendererCore {
                             size,
                             parts,
                         };
-                        let mut groups: Vec<_> = effect::groups(&effects).collect();
-                        let last = groups.pop().unwrap_or_default();
-                        for group in groups {
-                            let pass = self.begin_scene_pass_with_effects(
-                                encoder, &frame, depth_view, group, depth, queries,
-                            )?;
-                            end_scene_pass(pass, queries);
+                        if ran_non_effect {
+                            state.reset_after_custom();
                         }
-                        pass = self.begin_scene_pass_with_effects(
-                            encoder, &frame, depth_view, last, depth, queries,
-                        )?;
-                        state.reset_for_new_pass();
+                        for group in effect::groups(&effects) {
+                            if self.effects.can_draw_in_pass(group) {
+                                state.set_viewport_depth(&mut pass, viewport, (0., 1.));
+                                let (device, queue) =
+                                    (&self.resources.device, &self.resources.queue);
+                                let runs = self.effects.run(
+                                    device,
+                                    queue,
+                                    None,
+                                    &frame,
+                                    group,
+                                    &mut self.staging_pool,
+                                )?;
+                                self.effects
+                                    .finish(device, queue, &mut pass, &frame, runs)?;
+                            } else {
+                                self.reset_depth(&mut pass, depth, parts, size, &mut state);
+                                end_scene_pass(pass, queries);
+                                depth = depth.zeroed();
+                                pass = self.begin_scene_pass_with_effects(
+                                    encoder,
+                                    &frame,
+                                    depth_view,
+                                    group,
+                                    wgpu::LoadOp::Load,
+                                    depth,
+                                    queries,
+                                )?;
+                            }
+                            state.reset_for_new_pass();
+                        }
                         ran_non_effect = false;
                         let whole = (0, 0, size.width.0 as u32, size.height.0 as u32);
                         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
