@@ -4366,45 +4366,68 @@ impl Interactivity {
             Default::default()
         };
 
-        let group_hover_hitbox = self
+        let hover_style = self
+            .interactive()
+            .and_then(|fields| fields.hover_style.as_ref());
+        let group_hover_style = self
             .extra()
-            .and_then(|extra| extra.group_hover_style.as_ref())
-            .and_then(|group_hover| {
-                self.styling_group(&group_hover.group, Some(hitbox), window, cx)
-            });
-        let hover_state = element_state
-            .as_ref()
-            .and_then(|state| state.hover_state.clone());
-        if self
-            .extra()
-            .is_some_and(|extra| extra.group_hover_style.is_some())
-            && group_hover_hitbox.is_none()
-            && let Some(hover) = &hover_state
-        {
-            let mut state = hover.get();
-            if state.group {
-                state.group = false;
-                hover.set(state);
-                let current_view = window.current_view();
-                window.defer(cx, move |_, cx| cx.notify(current_view));
-            }
-        }
-        let mut painted_hover = hover_state
-            .as_ref()
-            .map(|state| state.get())
-            .unwrap_or_default();
-        let has_hover_style = self.has_hover_style();
+            .and_then(|extra| extra.group_hover_style.as_ref());
+        let group_hover_hitbox = group_hover_style
+            .and_then(|style| self.styling_group(&style.group, Some(hitbox), window, cx));
+        let has_hover_style = hover_style.is_some();
         let painted_hovered = has_hover_style && !hitbox_clipped_out && hitbox.is_hovered(window);
-        if has_hover_style {
-            // Content can move under a still pointer, which changes what is painted but not the state.
-            painted_hover.element = painted_hovered;
-        }
         let painted_group_hovered = group_hover_hitbox
             .as_ref()
             .is_some_and(|group_hitbox| group_hitbox.is_hovered(window));
         if let Some(group_hitbox) = &group_hover_hitbox {
-            painted_hover.group = painted_group_hovered;
             window.record_hover_style(group_hitbox.clone());
+        }
+
+        // Layout runs before the hit test and used the stored state, so lay the element out again if
+        // content moved under a still pointer. A hover style can move the element off the pointer,
+        // which would never settle, so give up until the two agree again.
+        if let Some(state) = element_state.as_deref_mut()
+            && let Some(hover_state) = &state.hover_state
+        {
+            let previous = hover_state.get();
+            let mut painted_hover = previous;
+            if has_hover_style {
+                painted_hover.element = painted_hovered;
+            }
+            if group_hover_style.is_some() {
+                painted_hover.group = painted_group_hovered;
+            }
+            if previous != painted_hover {
+                let needs_layout = (previous.element != painted_hover.element
+                    && hover_style.is_some_and(|style| !style.only_affects_paint()))
+                    || (previous.group != painted_hover.group
+                        && group_hover_style
+                            .is_some_and(|group| !group.style.only_affects_paint()));
+                if !needs_layout
+                    || cx.has_active_drag()
+                    || window.pointer_outside()
+                    || window.last_input_was_touch()
+                    || (previous != ElementHoverState::default()
+                        && window.last_input_was_keyboard())
+                {
+                    hover_state.set(painted_hover);
+                } else {
+                    let frame = window.rendered_frame.records.frame_generation as u32;
+                    let elapsed = frame.wrapping_sub(state.last_hover_mismatch);
+                    state.last_hover_mismatch = frame;
+                    if elapsed > 1 {
+                        state.hover_corrections = 0;
+                    }
+                    if (elapsed != 0 || state.hover_corrections == 0)
+                        && state.hover_corrections < MAX_HOVER_CORRECTIONS
+                    {
+                        state.hover_corrections += 1;
+                        hover_state.set(painted_hover);
+                        let current_view = window.current_view();
+                        window.defer(cx, move |_, cx| cx.notify(current_view));
+                    }
+                }
+            }
         }
 
         let merged_hover_listener = if drag_listener.is_none()
@@ -4420,7 +4443,9 @@ impl Interactivity {
         if has_hover_style && group_hover_hitbox.is_none() && merged_hover_listener.is_none() {
             self.paint_hover_listener(hitbox, element_state.as_deref(), window);
         } else if has_hover_style || group_hover_hitbox.is_some() {
-            let hover_state = hover_state.clone();
+            let hover_state = element_state
+                .as_ref()
+                .and_then(|state| state.hover_state.clone());
             let hitbox_id = hitbox.id;
             let current_view = window.current_view();
 
@@ -4466,22 +4491,6 @@ impl Interactivity {
                 });
             } else {
                 window.on_hover_input(update_style);
-            }
-        }
-
-        // Layout runs before the hit test and used the stored state, so lay the element out again if
-        // content moved under a still pointer. A hover style can move the element off the pointer,
-        // which would never settle, so give up until the two agree again.
-        if let Some(hover_state) = hover_state
-            && let Some(element_state) = element_state.as_deref_mut()
-        {
-            if hover_state.get() == painted_hover {
-                element_state.hover_corrections = 0;
-            } else if element_state.hover_corrections < MAX_HOVER_CORRECTIONS {
-                element_state.hover_corrections += 1;
-                hover_state.set(painted_hover);
-                let current_view = window.current_view();
-                window.defer(cx, move |_, cx| cx.notify(current_view));
             }
         }
 
@@ -5771,6 +5780,7 @@ pub struct InteractiveElementState {
     pub(crate) hover_state: Option<Rc<Cell<ElementHoverState>>>,
     /// How many frames in a row painted a different hover than they laid out.
     hover_corrections: u8,
+    last_hover_mismatch: u32,
     pub(crate) hover_listener_state: Option<Rc<Cell<bool>>>,
     pending_mouse_down: Option<Rc<RefCell<Option<PendingMouseDown>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)

@@ -13,7 +13,7 @@ use crate::{
     TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
 use gpui_util::canonical_float_bits;
-use refineable::Refineable;
+use refineable::{IsEmpty, Refineable};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -286,6 +286,63 @@ pub struct Style {
 }
 
 impl StyleRefinement {
+    /// Whether nothing before paint, such as layout or the text color that children inherit, would
+    /// change by applying this refinement to an element.
+    pub(crate) fn only_affects_paint(&self) -> bool {
+        matches!(self, Self {
+            display: None,
+            visibility: None,
+            overflow,
+            scrollbar_width: None,
+            allow_concurrent_scroll: None,
+            restrict_scroll_to_axis: None,
+            position: None,
+            inset,
+            size,
+            min_size,
+            max_size,
+            aspect_ratio: None,
+            margin,
+            padding,
+            border_widths,
+            align_items: None,
+            align_self: None,
+            align_content: None,
+            justify_content: None,
+            gap,
+            flex_direction: None,
+            flex_wrap: None,
+            flex_basis: None,
+            flex_grow: None,
+            flex_shrink: None,
+            background: _,
+            border_color: _,
+            border_style: None,
+            corner_radii,
+            box_shadow: _,
+            text,
+            mouse_cursor: _,
+            opacity: None,
+            grid_cols: None,
+            grid_rows: None,
+            grid_location: None,
+            #[cfg(debug_assertions)]
+            debug: None,
+            #[cfg(debug_assertions)]
+            debug_below: None,
+        } if overflow.is_empty()
+            && inset.is_empty()
+            && size.is_empty()
+            && min_size.is_empty()
+            && max_size.is_empty()
+            && margin.is_empty()
+            && padding.is_empty()
+            && border_widths.is_empty()
+            && gap.is_empty()
+            && corner_radii.is_empty()
+            && text.is_empty())
+    }
+
     /// The grid location of this element
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
         self.grid_location.get_or_insert_default()

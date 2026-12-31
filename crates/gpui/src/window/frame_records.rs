@@ -589,7 +589,7 @@ pub(crate) struct FrameRecords {
     current: FrameRecordId,
     open: SmallVec<[FrameRecordId; 16]>,
     open_layers: SmallVec<[(FrameRecordId, OpenLayer); 4]>,
-    frame_generation: u64,
+    pub(crate) frame_generation: u64,
     tx_depth: u32,
     allocated_in_tx: Vec<FrameRecordId>,
     reused_in_tx: Vec<ReusedRecord>,

@@ -6,6 +6,8 @@ mod dispatch;
 mod dispatch_node_tests;
 mod focus;
 mod frame_records;
+#[cfg(test)]
+mod hover;
 mod hover_readers;
 mod image_atlas;
 mod native_view;
@@ -21847,7 +21849,9 @@ mod tests {
         );
     }
 
-    struct FnView(Box<dyn FnMut(&mut Window, &mut Context<Self>) -> crate::AnyElement>);
+    pub(super) struct FnView(
+        pub(super) Box<dyn FnMut(&mut Window, &mut Context<Self>) -> crate::AnyElement>,
+    );
 
     impl crate::Render for FnView {
         fn render(
@@ -21859,14 +21863,17 @@ mod tests {
         }
     }
 
-    fn fn_view(
+    pub(super) fn fn_view(
         cx: &mut crate::App,
         f: impl FnMut(&mut Window, &mut Context<FnView>) -> crate::AnyElement + 'static,
     ) -> crate::Entity<FnView> {
         cx.new(|_| FnView(Box::new(f)))
     }
 
-    fn cached_box<V: crate::Render>(view: &crate::Entity<V>, px_size: f32) -> crate::AnyElement {
+    pub(super) fn cached_box<V: crate::Render>(
+        view: &crate::Entity<V>,
+        px_size: f32,
+    ) -> crate::AnyElement {
         view.clone()
             .cached(crate::StyleRefinement::default().size(px(px_size)))
             .into_any_element()

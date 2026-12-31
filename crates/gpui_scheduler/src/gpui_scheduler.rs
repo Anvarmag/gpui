@@ -6,6 +6,8 @@ mod executor;
 mod local_session;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 mod seeds;
+#[cfg(any(test, feature = "task-inspection"))]
+mod task_inspection;
 #[cfg(any(test, feature = "test-support"))]
 mod test_clock;
 #[cfg(any(test, feature = "test-support"))]
@@ -34,6 +36,8 @@ pub use local_session::{
 pub use seeds::{calculate_seeds, env_seed};
 #[cfg(any(test, feature = "test-support"))]
 pub use seeds::{default_seed, print_seed_progress};
+#[cfg(any(test, feature = "task-inspection"))]
+pub use task_inspection::{TaskId, TaskSnapshot, TaskStatus};
 #[cfg(any(test, feature = "test-support"))]
 pub use test_clock::TestClock;
 #[cfg(any(test, feature = "test-support"))]
@@ -135,6 +139,8 @@ impl SpawnTime {
 pub struct RunnableMeta {
     location: &'static Location<'static>,
     spawned: SpawnTime,
+    #[cfg(any(test, feature = "task-inspection"))]
+    id: TaskId,
 }
 
 impl RunnableMeta {
@@ -144,6 +150,8 @@ impl RunnableMeta {
         Self {
             location: Location::caller(),
             spawned: SpawnTime::new(Instant::now()),
+            #[cfg(any(test, feature = "task-inspection"))]
+            id: TaskId::next(),
         }
     }
 
@@ -155,6 +163,12 @@ impl RunnableMeta {
     /// The moment the task was spawned.
     pub const fn spawned(&self) -> SpawnTime {
         self.spawned
+    }
+
+    /// The task's identity, which its polls and snapshots share.
+    #[cfg(any(test, feature = "task-inspection"))]
+    pub const fn id(&self) -> TaskId {
+        self.id
     }
 }
 
