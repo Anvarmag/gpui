@@ -65,9 +65,10 @@ use unicode_segmentation::UnicodeSegmentation;
 #[cfg(target_os = "macos")]
 use gpui::{Hsla, Rgba};
 
+use crate::font_file::map_system_font;
 use crate::open_type::{
-    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, normalized_weight,
-    serialize_face,
+    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, has_readable_glyphs,
+    normalized_weight, serialize_face,
 };
 use crate::shaped_words::{ShapedWordCache, WordLayoutOutcome};
 
@@ -191,6 +192,7 @@ pub(crate) struct AppleTextSystemState {
     added_faces: Vec<AddedFace>,
     system_source: SystemSource,
     pub(crate) fonts: Vec<LoadedFont>,
+    mapped_faces: FxHashMap<FontId, FontData>,
     serialized_faces: FontDataCache<FontId>,
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
@@ -389,6 +391,7 @@ impl AppleTextSystem {
                 added_faces: Vec::new(),
                 system_source: SystemSource::new(),
                 fonts: Vec::new(),
+                mapped_faces: FxHashMap::default(),
                 serialized_faces: FontDataCache::default(),
                 font_selections: FxHashMap::default(),
                 font_ids_by_postscript_name: FxHashMap::default(),
@@ -524,11 +527,21 @@ impl PlatformTextSystem for AppleTextSystem {
 
     fn font_data(&self, font_id: FontId) -> Option<FontData> {
         let state = self.state.read();
+        if let Some(data) = state.mapped_faces.get(&font_id) {
+            return Some(data.clone());
+        }
         if let Some(data) = state.serialized_faces.get(&font_id) {
             return Some(FontData { data, index: 0 });
         }
         let font = state.fonts.get(font_id.0)?.font.native_font();
         drop(state);
+        if !has_readable_glyphs(&font) {
+            return None;
+        }
+        if let Some(data) = map_system_font(&font) {
+            let mut state = self.state.write();
+            return Some(state.mapped_faces.entry(font_id).or_insert(data).clone());
+        }
         let bytes = serialize_face(&font)?;
         let data = self.state.write().serialized_faces.insert(font_id, bytes);
         Some(FontData { data, index: 0 })
@@ -548,6 +561,9 @@ impl PlatformTextSystem for AppleTextSystem {
             .filter_map(|id| lock.fonts.get(id.0)?.font.postscript_name())
             .collect::<SmallVec<[_; 4]>>();
         let (fallback, fallback_name) = find_fallback(&font, character, |candidate| {
+            if !has_readable_glyphs(candidate) {
+                return None;
+            }
             let candidate = candidate.get_string_by_name_key(CTFontNameSpecifier::PostScript)?;
             if candidate == LAST_RESORT_POSTSCRIPT_NAME || excluded_names.contains(&candidate) {
                 return None;
@@ -615,17 +631,22 @@ impl PlatformTextSystem for AppleTextSystem {
 
     #[cfg(target_os = "macos")]
     fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
-        // When font smoothing is enabled, CoreGraphics thickens glyph strokes by an amount that
-        // depends on the foreground color's luminance. We replicate the logic used by CoreGraphics
-        // to select between the different levels of dilation.
-        if !font_smoothing_allowed_by_user() {
-            return 0;
-        }
-        let rgba: Rgba = color.into();
-        let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
-        let level = ((4.0 * luminance) + 0.5).floor() as i32;
-        level.clamp(0, 4) as u8
+        glyph_dilation(color, font_smoothing_allowed_by_user())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn glyph_dilation(color: Hsla, smooth_fonts: bool) -> u8 {
+    // When font smoothing is enabled, CoreGraphics thickens glyph strokes by an amount that
+    // depends on the foreground color's luminance. We replicate the logic used by CoreGraphics
+    // to select between the different levels of dilation.
+    if !smooth_fonts {
+        return UNSMOOTHED_GLYPH;
+    }
+    let rgba: Rgba = color.into();
+    let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+    let level = ((4.0 * luminance) + 0.5).floor() as i32;
+    level.clamp(0, 4) as u8
 }
 
 #[cfg(target_os = "macos")]
@@ -3273,6 +3294,27 @@ mod tests {
         font.weight = FontWeight::BOLD;
         let id = fonts.font_id(&font).unwrap();
         let data = fonts.font_data(id).unwrap();
+        assert!(Arc::ptr_eq(&data.data, &fonts.font_data(id).unwrap().data));
+        let bytes = data.data.as_ref().as_ref().to_vec();
+        let (reopened, _) = super::fonts_in_data(bytes.into())
+            .unwrap()
+            .swap_remove(data.index as usize);
+        assert_eq!(
+            reopened.load().unwrap().postscript_name(),
+            Some("Helvetica-Bold".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_font_data_reopens_an_added_face() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestFallback-Bold.ttf"
+            ))])
+            .unwrap();
+        let id = fonts.font_id(&font("GpuiTestFallback")).unwrap();
+        let data = fonts.font_data(id).unwrap();
         assert_eq!(data.index, 0);
         assert!(Arc::ptr_eq(&data.data, &fonts.font_data(id).unwrap().data));
         let reopened = core_text::font::new_from_buffer(data.data.as_ref().as_ref()).unwrap();
@@ -3281,6 +3323,16 @@ mod tests {
             reopened.get_string_by_name_key(CTFontNameSpecifier::PostScript),
             native.get_string_by_name_key(CTFontNameSpecifier::PostScript),
         );
+    }
+
+    /// Apple Color Emoji is larger than the whole budget for copied fonts.
+    #[test]
+    fn test_font_data_shares_large_system_fonts() {
+        let fonts = AppleTextSystem::new();
+        let base = fonts.font_id(&font("Helvetica")).unwrap();
+        let id = fonts.fallback_font(base, '😀', &[base]).unwrap();
+        let data = fonts.font_data(id).unwrap();
+        assert!(Arc::ptr_eq(&data.data, &fonts.font_data(id).unwrap().data));
     }
 
     #[test]
@@ -3336,6 +3388,41 @@ mod tests {
         assert_eq!(fonts.glyph_for_char(primary, 'y'), None);
         assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
         assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
+    }
+
+    /// Core Text prefers PingFang for Chinese text. Recent versions of it only have
+    /// outlines in Apple's `hvgl` table, which the SVG renderer can't read.
+    #[test]
+    fn test_svg_text_skips_faces_without_readable_glyphs() {
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(AppleTextSystem::new())));
+        let renderer = gpui::SvgRenderer::new(Arc::new(()), system);
+        for family in [
+            "Helvetica",
+            "sans-serif",
+            "PingFang SC",
+            "PingFang SC, Helvetica",
+            "Helvetica, PingFang SC",
+        ] {
+            let render = |text: &str| {
+                let svg = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50"><text x="5" y="30" font-size="20" font-family="{family}">{text}</text></svg>"#
+                );
+                let image = renderer.render_single_frame(svg.as_bytes(), 1.).unwrap();
+                let pixels = image.as_bytes(0).unwrap().to_vec();
+                assert!(
+                    pixels.chunks_exact(4).any(|pixel| pixel[3] > 0),
+                    "{text:?} in {family:?} is invisible"
+                );
+                pixels
+            };
+            // Missing glyphs would draw the same box for both characters.
+            for (first, second) in [("学", "生"), ("AI 学", "AI 生"), ("A", "I")] {
+                assert!(
+                    render(first) != render(second),
+                    "{first:?} and {second:?} look the same in {family:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4714,5 +4801,39 @@ mod tests {
         );
         assert_eq!(first.width, second.width);
         assert_eq!(first.runs.len(), second.runs.len());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_glyphs_are_not_thickened_when_font_smoothing_is_off() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        for scale_factor in [1., 2.] {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: fonts.glyph_for_char(font_id, 'n').unwrap(),
+                font_size: px(13.),
+                subpixel_variant: point(0, 0),
+                scale_factor,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+            let ink = |smooth_fonts| {
+                let params = RenderGlyphParams {
+                    dilation: super::glyph_dilation(gpui::black(), smooth_fonts),
+                    ..params.clone()
+                };
+                let (_, alpha) = fonts.draw_glyph(&params, bounds).unwrap();
+                alpha.into_iter().map(u32::from).sum::<u32>() as f32
+            };
+            let (off, on) = (ink(false), ink(true));
+            // Dark text also has dilation 0, and native apps thicken it while smoothing is on.
+            assert!(
+                off * 1.05 < on,
+                "at {scale_factor}x: ink {off} off, {on} on"
+            );
+        }
     }
 }

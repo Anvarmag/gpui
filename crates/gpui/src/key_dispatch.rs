@@ -712,6 +712,7 @@ impl DispatchTree {
         &self,
         action: &dyn Action,
         mut target: Option<DispatchNodeId>,
+        cx: &App,
     ) -> bool {
         let mut listeners = SmallVec::<[&[DispatchActionListener]; 32]>::new();
         while let Some(node_id) = target {
@@ -726,7 +727,7 @@ impl DispatchTree {
             group
                 .iter()
                 .any(|listener| listener.action_type == action_type)
-        })
+        }) || cx.has_global_action_listener(action)
     }
 
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
@@ -760,6 +761,48 @@ impl DispatchTree {
             .bindings_for_action_in_context(action, context_stack)
             .next_back()
             .cloned()
+    }
+
+    /// Like [`Self::bindings_for_action`] while `target` is focused. Also includes a binding that
+    /// runs because nothing handles the actions of the bindings that shadow it.
+    pub(crate) fn bindings_for_action_on_node(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+        cx: &App,
+    ) -> Vec<KeyBinding> {
+        self.keymap
+            .borrow()
+            .bindings_for_available_action(action, &self.context_stack(target), |action| {
+                self.is_action_available(action, target, cx)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The last result of [`Self::bindings_for_action_on_node`], but more efficient than getting
+    /// all bindings.
+    pub(crate) fn highest_precedence_binding_for_action_on_node(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+        cx: &App,
+    ) -> Option<KeyBinding> {
+        self.keymap
+            .borrow()
+            .bindings_for_available_action(action, &self.context_stack(target), |action| {
+                self.is_action_available(action, target, cx)
+            })
+            .next_back()
+            .cloned()
+    }
+
+    /// The key contexts from the root to `target`.
+    pub(crate) fn context_stack(&self, target: Option<DispatchNodeId>) -> Vec<KeyContext> {
+        self.dispatch_path(target)
+            .iter()
+            .filter_map(|node_id| self.node(*node_id).context.clone())
+            .collect()
     }
 
     pub(crate) fn bindings_for_input(
@@ -1026,10 +1069,11 @@ mod tests {
 
     use crate::{
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
-        InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
-        Modifiers, MouseButton, MouseDownEvent, NoAction, OperatingSystem, Pixels, PlatformInfo,
-        PlatformInput, PlatformTarget, PlatformWindow, Point, Render, Subscription, TestAppContext,
-        UTF16Selection, Unbind, VisualTestContext, Window, action::ActionRegistry,
+        InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent,
+        KeySequencePrecedence, Keymap, Modifiers, MouseButton, MouseDownEvent, NoAction,
+        OperatingSystem, Pixels, PlatformInfo, PlatformInput, PlatformTarget, PlatformWindow,
+        Point, Render, Subscription, TestAppContext, UTF16Selection, Unbind, VisualTestContext,
+        Window, action::ActionRegistry,
     };
 
     actions!(dispatch_test, [TestAction, SecondaryTestAction]);
@@ -1647,7 +1691,7 @@ mod tests {
         cx.update(|window, cx| {
             assert!(
                 window
-                    .highest_precedence_binding_for_action(&TestAction)
+                    .highest_precedence_binding_for_action(&TestAction, cx)
                     .is_some()
             );
             cx.bind_keys([KeyBinding::new(
@@ -1659,10 +1703,10 @@ mod tests {
 
         cx.simulate_keystrokes("ctrl-k");
         assert_eq!(other_count.get(), 1);
-        cx.update(|window, _| {
+        cx.update(|window, cx| {
             assert!(
                 window
-                    .highest_precedence_binding_for_action(&TestAction)
+                    .highest_precedence_binding_for_action(&TestAction, cx)
                     .is_none()
             );
         });
@@ -1688,13 +1732,13 @@ mod tests {
         cx.simulate_keystrokes("f1");
         assert_eq!(action_count.get(), 1);
 
-        cx.update(|window, _| {
+        cx.update(|window, cx| {
             let binding = window
-                .highest_precedence_binding_for_action(&TestAction)
+                .highest_precedence_binding_for_action(&TestAction, cx)
                 .expect("binding for the action");
             assert_eq!(binding.keystrokes().len(), 1);
             assert_eq!(binding.keystrokes()[0].key(), "f1");
-            assert_eq!(window.bindings_for_action(&TestAction).len(), 1);
+            assert_eq!(window.bindings_for_action(&TestAction, cx).len(), 1);
         });
     }
 
@@ -1796,6 +1840,148 @@ mod tests {
 
         assert_eq!(result.pending.len(), 1);
         assert!(!result.pending_has_binding);
+    }
+
+    /// An `Editor` in a `Workspace`. The workspace handles `TestAction`.
+    struct NestedContextsTestView {
+        editor: FocusHandle,
+        editor_handles_secondary_action: bool,
+        action_count: Rc<Cell<usize>>,
+    }
+
+    impl Render for NestedContextsTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::{InteractiveElement as _, ParentElement as _, prelude::FluentBuilder as _};
+            let action_count = self.action_count.clone();
+            crate::div()
+                .key_context("Workspace")
+                .on_action(move |_: &TestAction, _, _| action_count.set(action_count.get() + 1))
+                .child(
+                    crate::div()
+                        .key_context("Editor")
+                        .track_focus(&self.editor)
+                        .when(self.editor_handles_secondary_action, |editor| {
+                            editor.on_action(|_: &SecondaryTestAction, _, _| {})
+                        }),
+                )
+        }
+    }
+
+    fn setup_nested_contexts_test(
+        cx: &mut TestAppContext,
+        bindings: impl IntoIterator<Item = KeyBinding>,
+    ) -> (Entity<NestedContextsTestView>, VisualTestContext) {
+        cx.update(|cx| cx.bind_keys(bindings));
+        let (view, mut cx) = cx.add_window_view(|_, cx| NestedContextsTestView {
+            editor: cx.focus_handle(),
+            editor_handles_secondary_action: false,
+            action_count: Rc::default(),
+        });
+        view.update_in(&mut cx, |view, window, cx| window.focus(&view.editor, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[crate::test]
+    fn test_app_sets_key_sequence_precedence(cx: &mut TestAppContext) {
+        let (view, ref mut cx) = setup_nested_contexts_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-k", TestAction, Some("Editor")),
+                KeyBinding::new("ctrl-k x", SecondaryTestAction, Some("Workspace")),
+            ],
+        );
+        let action_count = view.read_with(cx, |view, _| view.action_count.clone());
+
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(action_count.get(), 0);
+        cx.update(|window, cx| {
+            assert!(window.has_pending_keystrokes());
+            window.clear_pending_keystrokes(cx);
+            cx.set_key_sequence_precedence(KeySequencePrecedence::DeepestThenLatest);
+        });
+
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(action_count.get(), 1);
+        cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+    }
+
+    #[crate::test]
+    fn test_bindings_for_action_include_fallback_for_unhandled_action(cx: &mut TestAppContext) {
+        let (view, ref mut cx) = setup_nested_contexts_test(
+            cx,
+            [
+                KeyBinding::new("tab", TestAction, Some("Workspace")),
+                KeyBinding::new("tab", SecondaryTestAction, Some("Editor")),
+            ],
+        );
+        let (editor, action_count) = view.read_with(cx, |view, _| {
+            (view.editor.clone(), view.action_count.clone())
+        });
+
+        // Whether `tab` is shown for `TestAction` has to match what pressing it does.
+        let assert_tab_runs_test_action = |cx: &mut VisualTestContext, expected: bool| {
+            cx.update(|window, cx| {
+                let action = &TestAction;
+                let shown = [
+                    !window.bindings_for_action(action, cx).is_empty(),
+                    !window
+                        .bindings_for_action_in(action, &editor, cx)
+                        .is_empty(),
+                    window
+                        .highest_precedence_binding_for_action(action, cx)
+                        .is_some(),
+                    window
+                        .highest_precedence_binding_for_action_in(action, &editor, cx)
+                        .is_some(),
+                ];
+                assert_eq!(shown, [expected; 4]);
+                assert_eq!(
+                    window.bindings_for_action(&SecondaryTestAction, cx).len(),
+                    1
+                );
+            });
+            action_count.set(0);
+            cx.simulate_keystrokes("tab");
+            assert_eq!(action_count.get(), usize::from(expected));
+        };
+
+        assert_tab_runs_test_action(cx, true);
+
+        view.update(cx, |view, cx| {
+            view.editor_handles_secondary_action = true;
+            cx.notify();
+        });
+        cx.run_frame();
+        assert_tab_runs_test_action(cx, false);
+
+        view.update(cx, |view, cx| {
+            view.editor_handles_secondary_action = false;
+            cx.notify();
+        });
+        cx.run_frame();
+        assert_tab_runs_test_action(cx, true);
+
+        cx.update(|_, cx| {
+            cx.on_action(|_: &SecondaryTestAction, _| {});
+        });
+        assert_tab_runs_test_action(cx, false);
+    }
+
+    #[crate::test]
+    fn test_global_action_stays_available_while_its_handler_runs(cx: &mut TestAppContext) {
+        let (_, ref mut cx) =
+            setup_nested_contexts_test(cx, [KeyBinding::new("tab", SecondaryTestAction, None)]);
+        let available = Rc::new(Cell::new(None));
+        cx.update(|_, cx| {
+            let available = available.clone();
+            cx.on_action(move |action: &SecondaryTestAction, cx| {
+                available.set(Some(cx.has_global_action_listener(action)));
+            });
+        });
+
+        cx.simulate_keystrokes("tab");
+        assert_eq!(available.get(), Some(true));
     }
 
     #[crate::test]

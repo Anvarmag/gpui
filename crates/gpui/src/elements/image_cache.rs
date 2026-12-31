@@ -313,4 +313,15 @@ mod tests {
             assert!(!ImageSource::from(LIST_IMAGE).is_asset_cached(cx));
         });
     }
+
+    #[gpui::test]
+    fn hidden_image_cache_skips_its_children(cx: &mut TestAppContext) {
+        cx.add_empty_window()
+            .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                image_cache(RetainAllImageCache::new(cx))
+                    .hidden()
+                    .child("child")
+                    .into_any_element()
+            });
+    }
 }

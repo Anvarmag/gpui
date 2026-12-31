@@ -7,7 +7,7 @@ use gpui::{
     px, size,
 };
 use gpui::{AsyncApp, EmptyView, Window, WindowHandle};
-use gpui::{Menu, MenuItem, SystemMenuType};
+use gpui::{Menu, MenuItem};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadMarker, class, msg_send};
 use objc2_app_kit::{NSApplication, NSCursor, NSMenu, NSView};
@@ -69,7 +69,8 @@ fn runs_on_appkit_main_thread() {
 #[test]
 async fn services_submenu_is_registered_with_appkit(cx: &mut AsyncApp) {
     let main = MainThreadMarker::new().expect("menus must be used on the main thread");
-    let services = MenuItem::os_submenu("Services", SystemMenuType::Services);
+    #[expect(deprecated)]
+    let services = MenuItem::os_submenu("Services", gpui::SystemMenuType::Services);
     cx.update(|cx| cx.set_menus([Menu::new("App").items([services])]));
 
     let app = NSApplication::sharedApplication(main);

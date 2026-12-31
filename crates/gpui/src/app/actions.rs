@@ -36,16 +36,11 @@ impl App {
     }
 
     pub(crate) fn has_global_action_listener(&self, action: &dyn Action) -> bool {
-        self.global_action_listeners
-            .get(&action.type_id())
-            .is_some_and(|listeners| !listeners.is_empty())
+        self.global_action_listeners.contains_key(&action.type_id())
     }
 
     pub(crate) fn include_global_actions(&self, actions: &mut Vec<Box<dyn Action>>) {
-        for (action_type, listeners) in &self.global_action_listeners {
-            if listeners.is_empty() {
-                continue;
-            }
+        for action_type in self.global_action_listeners.keys() {
             if let Err(ix) = actions.binary_search_by_key(action_type, |a| a.type_id())
                 && let Ok(action) = self.actions.build_action_type(action_type)
             {
@@ -252,7 +247,7 @@ mod tests {
     #[gpui::test]
     fn global_listener_registration_during_dispatch_preserves_state(cx: &mut TestAppContext) {
         let calls = Rc::new(Cell::new(0));
-        let available_during_dispatch = Rc::new(Cell::new(true));
+        let available_during_dispatch = Rc::new(Cell::new(false));
 
         cx.update(|app| {
             app.on_action({
@@ -275,6 +270,6 @@ mod tests {
             assert_eq!(calls.get(), 3);
         });
 
-        assert!(!available_during_dispatch.get());
+        assert!(available_during_dispatch.get());
     }
 }

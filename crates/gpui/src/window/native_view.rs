@@ -360,7 +360,7 @@ impl Window {
                 .iter()
                 .find(|binding| {
                     is_reserved(binding)
-                        || self.is_action_available_on_node(binding.action.as_ref(), node_id, cx)
+                        || dispatch_tree.is_action_available(binding.action.as_ref(), node_id, cx)
                 })
                 .is_some_and(is_reserved)
                 || dispatch_tree

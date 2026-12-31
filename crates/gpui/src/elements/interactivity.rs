@@ -16287,4 +16287,128 @@ mod tests {
             assert_eq!(handle.is_scrolled_to_end(), Some(true));
         }
     }
+
+    #[gpui::test]
+    fn group_drag_over_in_a_group_of_the_same_name_follows_the_outer_one(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div().size(px(100.)).group("target").child(
+                            div()
+                                .size(px(50.))
+                                .bg(crate::red())
+                                .group("target")
+                                .group_drag_over::<DraggedItem>("target", |style| {
+                                    style.bg(crate::blue())
+                                }),
+                        ),
+                    )
+            }
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
+        let left = crate::MouseButton::Left;
+        cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+        for (position, color) in [
+            (point(px(200.), px(200.)), crate::red()),
+            (point(px(80.), px(100.)), crate::blue()),
+            (point(px(25.), px(45.)), crate::blue()),
+            (point(px(200.), px(200.)), crate::red()),
+        ] {
+            cx.simulate_mouse_move(position, left, Modifiers::none());
+            cx.update(|window, cx| {
+                assert!(cx.has_active_drag());
+                window.refresh();
+                window.draw(cx);
+                let quads = window.painted_quads();
+                assert_eq!(quads.len(), 1);
+                assert_eq!(quads[0].background, color.into(), "at {position:?}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn on_pinch_fires_after_keyboard_input_and_respects_occlusion(cx: &mut TestAppContext) {
+        struct PinchView {
+            deltas: Rc<RefCell<Vec<f32>>>,
+        }
+
+        impl Render for PinchView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let deltas = self.deltas.clone();
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .on_pinch(move |event, _, _| {
+                        deltas.borrow_mut().push(event.delta);
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top_0()
+                            .size(px(50.))
+                            .occlude(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(50.))
+                            .top(px(50.))
+                            .size(px(50.))
+                            .block_mouse_except_scroll(),
+                    )
+            }
+        }
+
+        let deltas = Rc::new(RefCell::new(Vec::new()));
+        let window = AnyWindowHandle::from(cx.add_window({
+            let deltas = deltas.clone();
+            move |_, _| PinchView { deltas }
+        }));
+
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx);
+        })
+        .unwrap();
+
+        // Switch input modality to keyboard before pinching without moving the mouse.
+        key_down(cx, window, "a");
+
+        let pinch_at = |position: Point<Pixels>, delta: f32| {
+            PinchEvent {
+                position,
+                delta,
+                modifiers: Modifiers::default(),
+                phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input()
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(pinch_at(point(px(20.), px(20.)), 0.25), cx);
+            window.dispatch_event(pinch_at(point(px(75.), px(20.)), 0.5), cx);
+            window.dispatch_event(pinch_at(point(px(75.), px(75.)), 0.75), cx);
+        })
+        .unwrap();
+
+        assert_eq!(*deltas.borrow(), [0.25]);
+    }
 }

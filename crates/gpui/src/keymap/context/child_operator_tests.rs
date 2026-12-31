@@ -17,5 +17,8 @@ fn child_operator_needs_no_spaces() {
             And(Box::new(expected), Box::new(Identifier("Editor".into())))
         );
     }
-    assert_eq!(parse("g> != a"), NotEqual("g>".into(), "a".into()));
+    assert_eq!(
+        parse("g> != a"),
+        Not(Box::new(Equal("g>".into(), "a".into())))
+    );
 }

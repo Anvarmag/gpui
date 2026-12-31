@@ -604,10 +604,10 @@ mod tests {
     };
 
     use crate::{
-        Animation, Context, Div, ImageFrame, InteractiveElement, Pixels, Render, RenderImage,
-        ScrollDelta, ScrollEvent, ScrollStrategy, SpringAnimation, SpringConfig, TestAppContext,
-        UniformListScrollHandle, VisualTestContext, WindowHandle, div, img, point, prelude::*, px,
-        size, uniform_list,
+        Animation, Bounds, Context, Div, ImageFrame, InteractiveElement, Pixels, Render,
+        RenderImage, ScrollDelta, ScrollEvent, ScrollStrategy, SpringAnimation, SpringConfig,
+        TestAppContext, UniformListScrollHandle, VisualTestContext, WindowHandle, canvas, div, img,
+        point, prelude::*, px, size, uniform_list,
     };
 
     use super::*;
@@ -1773,5 +1773,203 @@ mod tests {
 
         assert_eq!(simulate_next_frame(&window, cx), 0);
         assert_eq!(*rendered_deltas.borrow(), vec![0.0]);
+    }
+
+    struct EmptyAnimationsTestView {
+        animations: Vec<Animation>,
+        rendered_deltas: Rc<RefCell<Vec<(usize, f32)>>>,
+        painted_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for EmptyAnimationsTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let rendered_deltas = self.rendered_deltas.clone();
+            let painted_bounds = self.painted_bounds.clone();
+            div().size_full().child(
+                div()
+                    .w(px(40.))
+                    .h(px(20.))
+                    .child(
+                        canvas(
+                            |bounds, _, _| bounds,
+                            move |_bounds, prepainted_bounds, _, _| {
+                                painted_bounds.borrow_mut().push(prepainted_bounds);
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .with_animations(
+                        "empty-animations",
+                        self.animations.clone(),
+                        move |this, ix, delta| {
+                            rendered_deltas.borrow_mut().push((ix, delta));
+                            this
+                        },
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_empty_animations_renders_element_unmodified(cx: &mut TestAppContext) {
+        for reduce_motion in [false, true] {
+            cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+            let rendered_deltas = Rc::new(RefCell::new(Vec::new()));
+            let painted_bounds = Rc::new(RefCell::new(Vec::new()));
+            let window = cx.open_window(size(px(100.), px(100.)), {
+                let rendered_deltas = rendered_deltas.clone();
+                let painted_bounds = painted_bounds.clone();
+                move |_, _| EmptyAnimationsTestView {
+                    animations: Vec::new(),
+                    rendered_deltas,
+                    painted_bounds,
+                }
+            });
+            cx.run_until_parked();
+
+            assert!(rendered_deltas.borrow().is_empty());
+            assert_eq!(painted_bounds.borrow().len(), 1);
+            assert_eq!(painted_bounds.borrow()[0].size, size(px(40.), px(20.)));
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+        }
+    }
+
+    #[gpui::test]
+    fn test_empty_animations_transitions_on_same_element_id(cx: &mut TestAppContext) {
+        let rendered_deltas = Rc::new(RefCell::new(Vec::new()));
+        let painted_bounds = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.), px(100.)), {
+            let rendered_deltas = rendered_deltas.clone();
+            let painted_bounds = painted_bounds.clone();
+            move |_, _| EmptyAnimationsTestView {
+                animations: Vec::new(),
+                rendered_deltas,
+                painted_bounds,
+            }
+        });
+        cx.run_until_parked();
+        assert!(rendered_deltas.borrow().is_empty());
+        assert_eq!(painted_bounds.borrow().len(), 1);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        // Transition from empty to a two-animation chain on the same element ID.
+        cx.advance_clock(Duration::from_millis(500));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second(), one_second()];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(*rendered_deltas.borrow(), vec![(0, 0.0)]);
+        assert_eq!(painted_bounds.borrow().len(), 2);
+
+        // Advance into the second animation so persisted animation_ix == 1.
+        cx.advance_clock(Duration::from_millis(1500));
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(
+            *rendered_deltas.borrow(),
+            vec![(0, 0.0), (0, 1.0), (1, 0.0)]
+        );
+
+        // Transition from non-empty (animation_ix == 1) back to empty.
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = Vec::new();
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(
+            *rendered_deltas.borrow(),
+            vec![(0, 0.0), (0, 1.0), (1, 0.0)]
+        );
+        assert_eq!(painted_bounds.borrow().len(), 5);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        // Transition from empty back to non-empty starts fresh at index 0, delta 0.
+        cx.advance_clock(Duration::from_millis(500));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second()];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(
+            *rendered_deltas.borrow(),
+            vec![(0, 0.0), (0, 1.0), (1, 0.0), (0, 0.0)]
+        );
+        cx.advance_clock(Duration::from_millis(500));
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(
+            *rendered_deltas.borrow(),
+            vec![(0, 0.0), (0, 1.0), (1, 0.0), (0, 0.0), (0, 0.5)]
+        );
+
+        // Transition from a capped animation with a pending wake timer to empty
+        // cancels the wake timer and stops rendering deltas.
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second().repeat().with_max_fps(2.0)];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        let deltas_before_clearing = rendered_deltas.borrow().len();
+
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = Vec::new();
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        let paints_after_clearing = painted_bounds.borrow().len();
+
+        cx.advance_clock(Duration::from_secs(2));
+        cx.run_frame();
+        assert_eq!(rendered_deltas.borrow().len(), deltas_before_clearing);
+        assert_eq!(painted_bounds.borrow().len(), paints_after_clearing);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        // Transitioning between non-empty and empty also works with reduce_motion.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second()];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(rendered_deltas.borrow().last(), Some(&(0, 1.0)));
+
+        let deltas_with_reduce_motion = rendered_deltas.borrow().len();
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = Vec::new();
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(rendered_deltas.borrow().len(), deltas_with_reduce_motion);
+        assert_eq!(
+            painted_bounds.borrow().last().map(|b| b.size),
+            Some(size(px(40.), px(20.)))
+        );
+    }
+
+    #[gpui::test]
+    fn test_caps_too_low_for_the_clock_never_schedule_a_render(cx: &mut TestAppContext) {
+        // One interval overflows `Instant`, one overflows `Duration` and one is infinite.
+        for max_fps in [1e-19, 1e-20, f32::from_bits(1)] {
+            let capped = one_second().repeat().with_max_fps(max_fps);
+            let (deltas, window) = open_test_window_with_animations(cx, vec![capped]);
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+            cx.advance_clock(Duration::from_secs(60 * 60));
+            cx.run_frame();
+            assert_eq!(*deltas.borrow(), [0.0], "max_fps: {max_fps}");
+        }
     }
 }

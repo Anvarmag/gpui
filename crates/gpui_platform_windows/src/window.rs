@@ -1349,6 +1349,7 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.active_status_change.clear();
         self.inner.state.callbacks.visibility_change.clear();
         self.inner.state.callbacks.request_frame.clear();
+        self.inner.state.restore_from_minimized.take();
         self.inner.dialog_owner.close();
         if let Some(owner) = self.inner.modal_owner
             && !self.inner.resources.registry.has_modal_dialog(owner)
@@ -10459,5 +10460,59 @@ pub(crate) mod tests {
             top_offset: Cell::new(top),
             caption_height: Cell::new(top),
         }
+    }
+
+    #[test]
+    fn minimized_window_closed_before_restore_drops_frame_callback() -> anyhow::Result<()> {
+        use super::{LPARAM, SendMessageW, WPARAM};
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SIZE_MINIMIZED, SIZE_RESTORED, WM_PAINT, WM_SIZE,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let frames = Rc::new(Cell::new(0));
+                inner.state.callbacks.request_frame.set(Box::new({
+                    let frames = frames.clone();
+                    move |_| frames.update(|count| count + 1)
+                }));
+                // SAFETY: The scalar size and paint messages target this thread's live window.
+                // Its queued destruction can't run before this task yields.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MINIMIZED as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    cx.update(|window, _| window.remove_window())?;
+                    anyhow::ensure!(IsWindow(Some(hwnd)).as_bool());
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_RESTORED as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    SendMessageW(hwnd, WM_PAINT, None, None);
+                }
+                anyhow::ensure!(
+                    frames.get() == 0,
+                    "request_frame ran {} time(s) after closing a minimized window",
+                    frames.get()
+                );
+                anyhow::ensure!(
+                    inner.state.callbacks.request_frame.take().is_none(),
+                    "request_frame was restored onto a closed window"
+                );
+                Ok(())
+            },
+        )?
     }
 }

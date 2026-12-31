@@ -738,6 +738,7 @@ impl WebWindowInner {
             let key_char = compute_key_char(&event, &key, modifiers, this.is_mac);
             let key = crate::event_translation::name_option_key(
                 key,
+                &event.code(),
                 event.key_code(),
                 modifiers,
                 this.is_mac,
@@ -821,6 +822,7 @@ impl WebWindowInner {
             let key_char = compute_key_char(&event, &key, modifiers, this.is_mac);
             let key = crate::event_translation::name_option_key(
                 key,
+                &event.code(),
                 event.key_code(),
                 modifiers,
                 this.is_mac,

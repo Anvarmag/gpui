@@ -389,7 +389,10 @@ impl KeybindingKeystroke {
 fn is_printable_key(key: &str) -> bool {
     !matches!(
         key,
-        "f1" | "f2"
+        "tab"
+            | "enter"
+            | "f1"
+            | "f2"
             | "f3"
             | "f4"
             | "f5"
@@ -885,19 +888,7 @@ mod tests {
 
     #[test]
     fn is_ime_in_progress_distinguishes_composable_and_non_printable_keys() {
-        for source in [
-            "a",
-            "A",
-            "1",
-            "-",
-            "space",
-            "tab",
-            "enter",
-            "shift-space",
-            "shift-tab",
-            "shift-enter",
-            "",
-        ] {
+        for source in ["a", "A", "1", "-", "space", "shift-space", ""] {
             assert!(
                 Keystroke::parse(source).unwrap().is_ime_in_progress(),
                 "{source:?}"
@@ -917,6 +908,10 @@ mod tests {
             "space-> ",
             "tab->\t",
             "enter->\n",
+            "tab",
+            "enter",
+            "shift-tab",
+            "shift-enter",
             "backspace",
             "delete",
             "escape",
@@ -1233,5 +1228,25 @@ mod tests {
         let with_fn = KeyBinding::new("fn-ß", NoAction, None);
         assert_eq!(plain.match_keystrokes(&typed), None);
         assert_eq!(with_fn.match_keystrokes(&typed), Some(false));
+    }
+
+    #[test]
+    fn tab_and_enter_without_key_char_are_not_ime_in_progress() {
+        for (source, simulated_char) in [("tab", "\t"), ("enter", "\n")] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(keystroke.key_char, None);
+            assert!(
+                !keystroke.is_ime_in_progress(),
+                "{source:?} without key_char should not report IME in progress"
+            );
+            assert_eq!(
+                keystroke.with_simulated_ime().key_char.as_deref(),
+                Some(simulated_char)
+            );
+        }
+
+        let dead_key = Keystroke::parse("a").unwrap();
+        assert_eq!(dead_key.key_char, None);
+        assert!(dead_key.is_ime_in_progress());
     }
 }

@@ -162,8 +162,6 @@ pub enum KeyBindingContextPredicate {
     Identifier(SharedString),
     /// A predicate that will match a given key-value pair.
     Equal(SharedString, SharedString),
-    /// A predicate that will match a given key-value pair not being present.
-    NotEqual(SharedString, SharedString),
     /// A predicate that will match a given predicate appearing below another predicate.
     /// in the element tree
     Descendant(
@@ -200,25 +198,21 @@ impl fmt::Display for KeyBindingContextPredicate {
         match self {
             Self::Identifier(name) => write!(f, "{name}"),
             Self::Equal(left, right) => write!(f, "{left} == {right}"),
-            Self::NotEqual(left, right) => write!(f, "{left} != {right}"),
             // `>` groups to the left, so only a nested child needs parentheses.
             Self::Descendant(parent, child) => match child.as_ref() {
                 Self::Descendant(..) => write!(f, "{parent} > ({child})"),
                 Self::Identifier(_)
                 | Self::Equal(..)
-                | Self::NotEqual(..)
                 | Self::Not(_)
                 | Self::And(..)
                 | Self::Or(..) => write!(f, "{parent} > {child}"),
             },
             Self::Not(pred) => match pred.as_ref() {
                 Self::Identifier(name) => write!(f, "!{name}"),
-                Self::Equal(..)
-                | Self::NotEqual(..)
-                | Self::Descendant(..)
-                | Self::Not(_)
-                | Self::And(..)
-                | Self::Or(..) => write!(f, "!({pred})"),
+                Self::Equal(left, right) => write!(f, "{left} != {right}"),
+                Self::Descendant(..) | Self::Not(_) | Self::And(..) | Self::Or(..) => {
+                    write!(f, "!({pred})")
+                }
             },
             Self::And(..) => self.fmt_joined(f, " && ", LogicalOperator::And, |node| {
                 matches!(node, Self::Or(..) | Self::Descendant(..))
@@ -251,14 +245,18 @@ impl KeyBindingContextPredicate {
     ///
     ///
     /// There is also a special child `>` operator that will match a predicate that is
-    /// below another predicate:
+    /// anywhere below another predicate:
     ///
     /// `StatusBar > mode == visible` -> A predicate that will match a context identifier `StatusBar`
     ///                                  and a child context that has the key `mode` with the
     ///                                  value `visible`
     ///
     /// This syntax supports `!=`, `||` and `&&` as logical operators.
-    /// You can also preface an operation or check with a `!` to negate it.
+    /// You can also preface an operation or check with a `!` to negate it. A negation checks all
+    /// contexts, or all contexts below the parent if it follows a `>`. `a != b` means `!(a == b)`.
+    ///
+    /// `>` binds less tightly than the other operators, so `A && B > C || D` means
+    /// `(A && B) > (C || D)`.
     pub fn parse(source: &str) -> Result<Self> {
         let source = skip_whitespace(source);
         let (predicate, rest) = Self::parse_expr(source, 0)?;
@@ -286,7 +284,6 @@ impl KeyBindingContextPredicate {
             let mut matches = |predicate: &Self| match predicate {
                 Self::Identifier(name) => context.contains(name),
                 Self::Equal(key, value) => context.get(key) == Some(value),
-                Self::NotEqual(key, value) => context.get(key) != Some(value),
                 _ => predicate.eval_with_matches(
                     &contexts[..depth],
                     contexts,
@@ -332,16 +329,20 @@ impl KeyBindingContextPredicate {
                 .get(left)
                 .map(|value| value == right)
                 .unwrap_or(false),
-            Self::NotEqual(left, right) => context
-                .get(left)
-                .map(|value| value != right)
-                .unwrap_or(true),
             Self::Not(pred) => {
                 // На разных глубинах отрицание проверяет один и тот же полный суффикс.
                 self.memoized_match(None, all_contexts, predicate_matches, |predicate_matches| {
-                    // An identifier only needs the current context, not each prefix of the stack.
-                    if let Self::Identifier(name) = pred.as_ref() {
-                        return !all_contexts.iter().any(|context| context.contains(name));
+                    // These only need the current context, not each prefix of the stack.
+                    match pred.as_ref() {
+                        Self::Identifier(name) => {
+                            return !all_contexts.iter().any(|context| context.contains(name));
+                        }
+                        Self::Equal(key, value) => {
+                            return !all_contexts
+                                .iter()
+                                .any(|context| context.get(key) == Some(value));
+                        }
+                        Self::Descendant(..) | Self::Not(_) | Self::And(..) | Self::Or(..) => {}
                     }
                     !(1..=all_contexts.len()).any(|depth| {
                         pred.eval_with_matches(
@@ -352,6 +353,8 @@ impl KeyBindingContextPredicate {
                     })
                 })
             }
+            // Any matching parent will do: with `Pane > !Modal`, a pane inside a modal
+            // matches even though the pane around that modal doesn't.
             Self::Descendant(parent, child) => self.memoized_match(
                 Some(contexts),
                 all_contexts,
@@ -426,7 +429,7 @@ impl KeyBindingContextPredicate {
     // из-за отрицания, в том числе в условии для предка.
     fn can_match_in_narrower_scope(&self) -> bool {
         match self {
-            Self::Identifier(_) | Self::Equal(_, _) | Self::NotEqual(_, _) => false,
+            Self::Identifier(_) | Self::Equal(_, _) => false,
             Self::Not(_) => true,
             Self::Descendant(parent, _) => parent.can_match_in_narrower_scope(),
             Self::And(left, right) | Self::Or(left, right) => {
@@ -438,9 +441,7 @@ impl KeyBindingContextPredicate {
     // Условия последнего контекста сохраняются при переходе к любому внутреннему предку.
     fn last_context_can_match(&self, context: &KeyContext) -> bool {
         match self {
-            Self::Identifier(_) | Self::Equal(_, _) | Self::NotEqual(_, _) => {
-                self.eval(std::slice::from_ref(context))
-            }
+            Self::Identifier(_) | Self::Equal(_, _) => self.eval(std::slice::from_ref(context)),
             Self::Not(_) => true,
             Self::Descendant(_, child) => child.last_context_can_match(context),
             Self::And(left, right) => {
@@ -455,12 +456,7 @@ impl KeyBindingContextPredicate {
     /// Returns whether or not this predicate matches all possible contexts matched by
     /// the other predicate.
     pub fn is_superset(&self, other: &Self) -> bool {
-        let excludes_the_same_value = matches!(
-            (self, other),
-            (Self::NotEqual(key, value), Self::Not(excluded))
-                if matches!(&**excluded, Self::Equal(k, v) if k == key && v == value)
-        );
-        if self == other || excludes_the_same_value {
+        if self == other {
             return true;
         }
 
@@ -477,7 +473,6 @@ impl KeyBindingContextPredicate {
             }
             KeyBindingContextPredicate::Identifier(_)
             | KeyBindingContextPredicate::Equal(_, _)
-            | KeyBindingContextPredicate::NotEqual(_, _)
             | KeyBindingContextPredicate::Descendant(_, _)
             | KeyBindingContextPredicate::Not(_) => false,
         };
@@ -503,18 +498,9 @@ impl KeyBindingContextPredicate {
                 self.is_superset(left) || self.is_superset(right)
             }
             KeyBindingContextPredicate::Identifier(_) => false,
-            KeyBindingContextPredicate::Equal(key, value) => match self {
-                KeyBindingContextPredicate::Identifier(name) => name == key,
-                KeyBindingContextPredicate::NotEqual(name, excluded) => {
-                    name == key && excluded != value
-                }
-                KeyBindingContextPredicate::Equal(_, _)
-                | KeyBindingContextPredicate::Descendant(_, _)
-                | KeyBindingContextPredicate::Not(_)
-                | KeyBindingContextPredicate::And(_, _)
-                | KeyBindingContextPredicate::Or(_, _) => false,
-            },
-            KeyBindingContextPredicate::NotEqual(_, _) => false,
+            KeyBindingContextPredicate::Equal(key, _) => {
+                matches!(self, KeyBindingContextPredicate::Identifier(name) if name == key)
+            }
             KeyBindingContextPredicate::Not(_) => false,
             KeyBindingContextPredicate::Or(_, _) => false,
         }
@@ -643,7 +629,7 @@ impl KeyBindingContextPredicate {
 
     fn new_neq(self, other: Self) -> Result<Self> {
         if let (Self::Identifier(left), Self::Identifier(right)) = (self, other) {
-            Ok(Self::NotEqual(left, right))
+            Ok(Self::Not(Box::new(Self::Equal(left, right))))
         } else {
             anyhow::bail!("operands of != must be identifiers");
         }
@@ -747,6 +733,7 @@ mod tests {
 
     use super::*;
     use KeyBindingContextPredicate::*;
+    use itertools::{Itertools as _, repeat_n};
 
     #[test]
     fn test_actions_definition() {
@@ -848,7 +835,7 @@ mod tests {
         );
         assert_eq!(
             KeyBindingContextPredicate::parse("c!=d").unwrap(),
-            NotEqual("c".into(), "d".into())
+            Not(Box::new(Equal("c".into(), "d".into())))
         );
         assert_eq!(
             KeyBindingContextPredicate::parse("c == !d")
@@ -919,6 +906,77 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_every_operator_combination() {
+        const OPERATORS: [&str; 5] = [">", "||", "&&", "==", "!="];
+        const LOOSEST_FIRST: [&[&str]; 4] = [&[">"], &["||"], &["&&"], &["==", "!="]];
+
+        /// Splits at the last of the loosest operators. `None` if the source is invalid.
+        fn group(
+            operands: &[KeyBindingContextPredicate],
+            operators: &[&str],
+        ) -> Option<KeyBindingContextPredicate> {
+            let Some(split) = LOOSEST_FIRST
+                .iter()
+                .find_map(|level| operators.iter().rposition(|op| level.contains(op)))
+            else {
+                return Some(operands[0].clone());
+            };
+            let left = group(&operands[..=split], &operators[..split])?;
+            let right = group(&operands[split + 1..], &operators[split + 1..])?;
+            match (operators[split], left, right) {
+                (">", left, right) => Some(Descendant(Box::new(left), Box::new(right))),
+                ("||", left, right) => Some(Or(Box::new(left), Box::new(right))),
+                ("&&", left, right) => Some(And(Box::new(left), Box::new(right))),
+                ("==", Identifier(left), Identifier(right)) => Some(Equal(left, right)),
+                ("!=", Identifier(left), Identifier(right)) => {
+                    Some(Not(Box::new(Equal(left, right))))
+                }
+                _ => None,
+            }
+        }
+
+        // Three operators between four operands, each negated up to two times.
+        let operators = repeat_n(OPERATORS, 3).multi_cartesian_product();
+        let negations = repeat_n(0..3, 4).multi_cartesian_product();
+        for (operators, negations) in operators.cartesian_product(negations) {
+            let mut source = String::new();
+            let mut operands = Vec::new();
+            for (ix, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+                if ix > 0 {
+                    source += &format!(" {} ", operators[ix - 1]);
+                }
+                source += &"! ".repeat(negations[ix]);
+                source += name;
+                operands.push(
+                    (0..negations[ix])
+                        .fold(Identifier(name.into()), |operand, _| Not(Box::new(operand))),
+                );
+            }
+
+            let expected = group(&operands, &operators);
+            for source in [source.replace(' ', ""), source] {
+                let parsed = KeyBindingContextPredicate::parse(&source).ok();
+                assert_eq!(parsed, expected, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_vim_operators_as_values() {
+        for (source, operator) in [
+            ("vim_operator == >", ">"),
+            ("vim_operator==>", ">"),
+            ("vim_operator == g?", "g?"),
+            ("vim_operator == g~", "g~"),
+        ] {
+            assert_eq!(
+                KeyBindingContextPredicate::parse(source).unwrap(),
+                Equal("vim_operator".into(), operator.into())
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_parenthesized_expressions() {
         assert_eq!(
             KeyBindingContextPredicate::parse("a && (b == c || d != e)").unwrap(),
@@ -926,7 +984,7 @@ mod tests {
                 Box::new(Identifier("a".into())),
                 Box::new(Or(
                     Box::new(Equal("b".into(), "c".into())),
-                    Box::new(NotEqual("d".into(), "e".into())),
+                    Box::new(Not(Box::new(Equal("d".into(), "e".into())))),
                 )),
             ),
         );
@@ -953,6 +1011,17 @@ mod tests {
         assert_is_superset("!editor", "workspace > !editor", false);
         assert_is_superset("!editor", "workspace && !editor", true);
 
+        assert_is_superset("!modal", "pane && !modal", true);
+        assert_is_superset("editor", "pane > (editor && !modal)", true);
+        assert_is_superset("!modal || editor", "pane > editor", true);
+        assert_is_superset("pane > !modal", "workspace > (pane > !modal)", true);
+
+        // The right side allows a modal above the pane.
+        assert_is_superset("!modal", "pane > !modal", false);
+        assert_is_superset("mode != full", "pane > mode != full", false);
+        assert_is_superset("editor && !modal", "pane > (editor && !modal)", false);
+        assert_is_superset("!modal > editor", "pane > (!modal > editor)", false);
+
         assert_is_superset("foo || bar || baz", "bar", true);
         assert_is_superset("foo || bar || baz", "quux", false);
 
@@ -973,7 +1042,7 @@ mod tests {
         assert_is_superset("mode", "mode == full", true);
         assert_is_superset("full", "mode == full", false);
         assert_is_superset("mode == full", "mode", false);
-        assert_is_superset("mode != full", "mode == partial", true);
+        assert_is_superset("mode != full", "mode == partial", false);
         assert_is_superset("mode != full", "mode == full", false);
         assert_is_superset("mode != full", "size == partial", false);
 
@@ -1039,6 +1108,111 @@ mod tests {
             let b = KeyBindingContextPredicate::parse(b).unwrap();
             assert_eq!(a.is_superset(&b), expected, "({a}).is_superset({b})");
         }
+    }
+
+    #[test]
+    fn test_deepest_matching_depth() {
+        #[track_caller]
+        fn assert_depths(predicate: &str, cases: &[(&str, Option<usize>)]) {
+            let predicate = KeyBindingContextPredicate::parse(predicate).unwrap();
+            for (contexts, expected) in cases {
+                let context_stack = contexts
+                    .split(" > ")
+                    .map(|context| KeyContext::parse(context).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    predicate.depth_of(&context_stack),
+                    *expected,
+                    "{predicate} in {contexts}"
+                );
+            }
+        }
+
+        assert_depths(
+            "Editor",
+            &[
+                ("Workspace > Editor", Some(2)),
+                ("Editor > Menu", Some(1)),
+                ("Workspace", None),
+            ],
+        );
+        assert_depths(
+            "Editor || Menu",
+            &[("Editor > Menu", Some(2)), ("Editor > Pane", Some(1))],
+        );
+        // Both sides have to match the same context.
+        assert_depths(
+            "Editor && mode == full",
+            &[
+                ("Editor mode=full", Some(1)),
+                ("Editor mode=single", None),
+                ("Editor > mode=full", None),
+            ],
+        );
+
+        assert_depths(
+            "Pane > Editor",
+            &[
+                ("Pane > Editor", Some(2)),
+                ("Workspace > Pane > Split > Editor", Some(4)),
+                ("Editor > Pane", None),
+                ("Editor", None),
+            ],
+        );
+        assert_depths("Pane > Pane", &[("Pane", None), ("Pane > Pane", Some(2))]);
+        assert_depths(
+            "Workspace > Pane > Editor",
+            &[("Workspace > Pane > Editor", Some(3))],
+        );
+        for predicate in ["Pane > (Pane > Editor)", "(Pane > Pane) > Editor"] {
+            assert_depths(predicate, &[("Workspace > Pane > Editor", None)]);
+        }
+
+        // Any matching parent will do, not only the nearest.
+        assert_depths(
+            "Pane > (Split > Editor)",
+            &[("Pane > Split > Pane > Editor", Some(4))],
+        );
+
+        // A negation checks all contexts.
+        assert_depths(
+            "!Editor",
+            &[
+                ("Workspace > Pane", Some(2)),
+                ("Workspace > Editor", None),
+                ("Editor > Menu", None),
+            ],
+        );
+        assert_depths("!!Editor", &[("Editor", Some(1)), ("Workspace", None)]);
+        assert_depths(
+            "!(Pane > Editor)",
+            &[("Editor > Pane", Some(2)), ("Pane > Editor", None)],
+        );
+        for predicate in ["mode != full", "!(mode == full)"] {
+            assert_depths(
+                predicate,
+                &[
+                    ("Editor", Some(1)),
+                    ("Editor mode=single > Menu", Some(2)),
+                    ("Editor mode=full > Menu", None),
+                    ("Workspace > Editor mode=full", None),
+                ],
+            );
+        }
+
+        // Below a parent, it checks all contexts below that parent.
+        assert_depths(
+            "Pane > !Modal",
+            &[
+                ("Pane > Editor", Some(2)),
+                ("Modal > Pane > Editor", Some(3)),
+                ("Pane > Modal > Pane > Editor", Some(4)),
+                ("Pane > Modal", None),
+                ("Pane > Modal > Editor", None),
+                ("Pane > Editor > Modal", None),
+                ("Pane > Modal > Pane > Editor > Modal", None),
+            ],
+        );
     }
 
     #[test]
@@ -1185,7 +1359,8 @@ mod tests {
         for (source, expected) in [
             ("Editor", Some(3)),
             ("Editor && mode == browse", Some(2)),
-            ("Editor && mode != rename", Some(2)),
+            ("Editor && mode != rename", None),
+            ("Editor && mode != insert", Some(3)),
             ("Editor && missing != browse", Some(3)),
             ("mode == rename && Editor", Some(3)),
             ("Editor && !Menu", None),
@@ -1242,7 +1417,7 @@ mod tests {
             Box::new(Equal(SharedString::new(a), SharedString::new(b)))
         }
         fn not_eq(a: &str, b: &str) -> Box<KeyBindingContextPredicate> {
-            Box::new(NotEqual(SharedString::new(a), SharedString::new(b)))
+            not(eq(a, b))
         }
         fn and(
             a: Box<KeyBindingContextPredicate>,
@@ -1331,5 +1506,15 @@ mod tests {
             let parsed = KeyBindingContextPredicate::parse(&actual).unwrap();
             assert_eq!(parsed, *predicate);
         }
+    }
+
+    #[test]
+    fn test_parse_equality_with_invalid_operand() {
+        assert_eq!(
+            KeyBindingContextPredicate::parse("c == !d")
+                .unwrap_err()
+                .to_string(),
+            "operands of == must be identifiers"
+        );
     }
 }

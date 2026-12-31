@@ -451,10 +451,6 @@ fn isolated_display_single_clipboard_buffer() {
     }
 }
 
-#[cfg_attr(
-    not(feature = "x11"),
-    allow(unused_variables, reason = "only an X11 check uses the platform")
-)]
 async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     // Neither --ignored nor the window manager opt-in authorizes global input.
     let compositor = cx.update(|cx| cx.compositor_name());
@@ -472,6 +468,11 @@ async fn exercise_display(platform: &LinuxPlatform, cx: &mut AsyncApp) {
     #[cfg(feature = "x11")]
     if compositor == "X11" {
         check_input_method_text();
+    }
+
+    #[cfg(feature = "wayland")]
+    if compositor == "Wayland" {
+        check_fractional_scale_destroyed(platform, cx).await;
     }
 
     let (events, mut received) = mpsc::unbounded();
@@ -618,6 +619,31 @@ fn needless_libraries() -> BTreeSet<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+// Destroying a wl_surface leaves its fractional scale object behind in the client and compositor.
+#[cfg(feature = "wayland")]
+async fn check_fractional_scale_destroyed(platform: &LinuxPlatform, cx: &mut AsyncApp) {
+    use wayland_client::Proxy as _;
+
+    let handle = open_window(cx, point(px(40.), px(40.)), |_| {
+        CountRenders(Rc::new(Cell::new(0)))
+    })
+    .await;
+    let scales = {
+        let connection = platform.connection.borrow();
+        let super::DisplayConnection::Wayland(connection) = &*connection else {
+            panic!("expected a Wayland connection");
+        };
+        connection.fractional_scales()
+    };
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    // Sway 1.7, which CI runs on pull requests, doesn't support the protocol.
+    let Some(scales) = scales else { return };
+    assert_eq!(scales.len(), 1);
+    assert!(!scales[0].is_alive());
 }
 
 #[cfg(feature = "x11")]

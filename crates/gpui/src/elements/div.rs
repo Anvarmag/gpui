@@ -764,11 +764,14 @@ impl Element for Div {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Bounds, Context, Div, ExternalPaths, FileDropEvent, FocusHandle, IntoElement, Modifiers,
-        Pixels, Point, Render, ScrollHandle, Stateful, TestAppContext, VisualTestContext, Window,
-        div, point, prelude::*, px, size,
+        Bounds, Context, Div, Empty, ExternalPaths, FileDropEvent, FocusHandle, IntoElement,
+        Modifiers, MouseButton, Pixels, Point, Render, ScrollHandle, Stateful, TestAppContext,
+        VisualTestContext, Window, canvas, div, point, prelude::*, px, size,
     };
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     #[gpui::test]
     fn children_bounds_are_reported_with_a_tracked_scroll_handle(cx: &mut TestAppContext) {
@@ -1158,7 +1161,7 @@ mod tests {
         }
     }
 
-    #[crate::test]
+    #[gpui::test]
     fn children_prepainted_reports_children_of_a_tracked_scroll_container(cx: &mut TestAppContext) {
         let expected = [px(0.), px(20.), px(40.)]
             .map(|top| Bounds::new(point(px(0.), top), size(px(10.), px(20.))));
@@ -1510,5 +1513,57 @@ mod tests {
             window.rendered_frame.scene.quads[0].background
         });
         assert_eq!(unhovered_bg, crate::blue().into());
+    }
+
+    #[gpui::test]
+    fn children_hidden_in_prepaint_are_not_painted_by_a_group_style(cx: &mut TestAppContext) {
+        struct HiddenUntilGroupHover {
+            child_painted: Rc<Cell<bool>>,
+        }
+
+        impl Render for HiddenUntilGroupHover {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let child_painted = self.child_painted.clone();
+                div()
+                    .id("row")
+                    .group("row")
+                    .size(px(100.))
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+                    .child(
+                        div()
+                            .hidden()
+                            .group_hover("row", |style| style.flex())
+                            .group_drag_over::<()>("row", |style| style.flex())
+                            .child(canvas(
+                                |_, _, _| {},
+                                move |_, _, _, _| child_painted.set(true),
+                            )),
+                    )
+            }
+        }
+
+        let child_painted = Rc::new(Cell::new(false));
+        let (_, mut cx) = cx.add_window_view(|_, _| HiddenUntilGroupHover {
+            child_painted: child_painted.clone(),
+        });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked_with_frame();
+        assert!(!child_painted.get());
+
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(40.), px(40.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked_with_frame();
+        assert!(!child_painted.get());
     }
 }

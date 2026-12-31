@@ -94,6 +94,7 @@ impl JumpList {
                     checked: _,
                     disabled,
                 } => (!disabled).then_some((name, action)),
+                #[expect(deprecated, reason = "Ignore legacy system menus too")]
                 MenuItem::Separator | MenuItem::Submenu(_) | MenuItem::SystemMenu(_) => {
                     log::error!("Only `MenuItem::Action` is supported for dock menu on Windows.");
                     None

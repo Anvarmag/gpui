@@ -1434,6 +1434,11 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fractional_scale(&self) -> Option<wp_fractional_scale_v1::WpFractionalScaleV1> {
+        self.state.borrow().fractional_scale.clone()
+    }
+
     pub(crate) fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
         self.state.borrow().surface_state.toplevel().cloned()
     }

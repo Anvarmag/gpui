@@ -66,27 +66,44 @@ pub(crate) fn key_char_from_dom_key(key: &str, key_code: u32) -> Option<String> 
         .then(|| key.to_string())
 }
 
-/// Names an Option key press on Apple platforms by the letter, digit or space of its key, as
-/// GPUI's macOS platform does. Browsers report the character that Option types, so `alt-b`
-/// arrives as `alt-∫`.
+/// Names an Alt key press by the key itself. Browsers report the character that Option types on
+/// Apple platforms, so `alt-b` arrives as `alt-∫`, and `Dead` for a key that starts an accent.
+/// Elsewhere Alt leaves an ASCII key alone.
 pub(crate) fn name_option_key(
     key: String,
+    code: &str,
     key_code: u32,
     modifiers: Modifiers,
     is_mac: bool,
 ) -> String {
     // Named keys such as `left` keep their name.
-    if !is_mac || !modifiers.alt || key.chars().count() != 1 {
+    let is_changed = key == "dead" || (key.chars().count() == 1 && (is_mac || !key.is_ascii()));
+    if !modifiers.alt || !is_changed {
         return key;
     }
-    // `keyCode` follows the keyboard layout, which `code` does not.
-    match char::from_u32(key_code) {
-        Some(letter @ 'A'..='Z') => letter.to_ascii_lowercase().to_string(),
-        // With Shift, the key types a symbol that `keyCode` does not tell.
-        Some(digit @ '0'..='9') if !modifiers.shift => digit.to_string(),
-        Some(' ') => "space".to_string(),
-        _ => key,
+    key_without_alt(code, key_code, modifiers.shift).unwrap_or(key)
+}
+
+/// The key as GPUI names it when Alt is not held. Symbols include Shift.
+///
+/// Letters follow the active layout through `keyCode`. The browser doesn't say which symbols
+/// the layout has, so digits and punctuation assume a US keyboard.
+fn key_without_alt(code: &str, key_code: u32, shift: bool) -> Option<String> {
+    const UNIDENTIFIED: u32 = 0;
+
+    if let Some(letter @ 'A'..='Z') = char::from_u32(key_code) {
+        return Some(letter.to_ascii_lowercase().to_string());
     }
+    if let Some(letter) = code.strip_prefix("Key") {
+        // Any other key code means that the layout has a symbol where a US keyboard has this
+        // letter, such as `'` for `KeyQ` on Dvorak.
+        return matches!(key_code, UNIDENTIFIED | INPUT_METHOD_KEY_CODE)
+            .then(|| letter.to_ascii_lowercase());
+    }
+    if code == "Space" {
+        return Some("space".to_string());
+    }
+    us_symbol(code, shift).map(str::to_string)
 }
 
 /// Drops Shift from symbol keystrokes, as GPUI's Linux platform does.
@@ -121,10 +138,22 @@ pub(crate) fn latin_key(key: String, code: &str, shift: bool) -> String {
     if let Some(letter) = code.strip_prefix("Key") {
         return letter.to_lowercase();
     }
-    if let Some(digit) = code.strip_prefix("Digit").filter(|_| !shift) {
-        return digit.to_string();
-    }
-    match (code, shift) {
+    us_symbol(code, shift).map_or(key, str::to_string)
+}
+
+/// The digit or punctuation that a physical key types on a US keyboard.
+fn us_symbol(code: &str, shift: bool) -> Option<&'static str> {
+    Some(match (code, shift) {
+        ("Digit0", false) => "0",
+        ("Digit1", false) => "1",
+        ("Digit2", false) => "2",
+        ("Digit3", false) => "3",
+        ("Digit4", false) => "4",
+        ("Digit5", false) => "5",
+        ("Digit6", false) => "6",
+        ("Digit7", false) => "7",
+        ("Digit8", false) => "8",
+        ("Digit9", false) => "9",
         ("Digit1", true) => "!",
         ("Digit2", true) => "@",
         ("Digit3", true) => "#",
@@ -157,9 +186,8 @@ pub(crate) fn latin_key(key: String, code: &str, shift: bool) -> String {
         ("Period", true) => ">",
         ("Slash", false) => "/",
         ("Slash", true) => "?",
-        _ => return key,
-    }
-    .to_string()
+        _ => return None,
+    })
 }
 
 /// The GPUI name of a DOM key that the native platforms don't call by its DOM name.
@@ -479,35 +507,59 @@ mod tests {
     }
 
     #[test]
-    fn option_keys_on_apple_platforms_are_named_by_their_key() {
+    fn option_keys_are_named_by_their_key() {
         let alt = Modifiers::alt();
         let alt_shift = Modifiers { shift: true, ..alt };
         let command_alt = Modifiers {
             platform: true,
             ..alt
         };
-        // What browsers report for Option keys of a US layout: `key` and `keyCode`.
-        for (key, key_code, modifiers, expected) in [
-            ("∫", 66, alt, "b"),
-            ("ı", 66, alt_shift, "b"),
-            ("ƒ", 70, command_alt, "f"),
-            ("¡", 49, alt, "1"),
-            // With Shift, the key types a symbol that `keyCode` does not tell.
-            ("⁄", 49, alt_shift, "⁄"),
-            ("\u{a0}", 32, alt, "space"),
-            ("left", 37, alt, "left"),
-            ("…", 186, alt, "…"),
-            ("!", 49, Modifiers::shift(), "!"),
-        ] {
-            let name = name_option_key(key.to_string(), key_code, modifiers, true);
-            assert_eq!(name, expected, "{key}");
-        }
-        // Elsewhere the reported character is the key, as with AltGr.
-        let alt_gr = Modifiers {
+        let ctrl_alt = Modifiers {
             control: true,
             ..alt
         };
-        assert_eq!(name_option_key("@".to_string(), 81, alt_gr, false), "@");
+        // What browsers report for Option keys: `key`, `code` and `keyCode`.
+        for (key, code, key_code, modifiers, expected) in [
+            ("∫", "KeyB", 66, alt, "b"),
+            ("ı", "KeyB", 66, alt_shift, "b"),
+            ("ƒ", "KeyF", 70, command_alt, "f"),
+            ("å", "KeyA", 65, ctrl_alt, "a"),
+            ("¡", "Digit1", 49, alt, "1"),
+            ("\u{a0}", "Space", 32, alt, "space"),
+            ("left", "ArrowLeft", 37, alt, "left"),
+            ("5", "Numpad5", 101, alt, "5"),
+            ("!", "Digit1", 49, Modifiers::shift(), "!"),
+            ("é", "Digit2", 50, Modifiers::none(), "é"),
+            // Keys that start an accent.
+            ("dead", "KeyN", 78, alt, "n"),
+            ("dead", "Backquote", 192, alt, "`"),
+            // Symbols include Shift, as without Option.
+            ("⁄", "Digit1", 49, alt_shift, "!"),
+            ("…", "Semicolon", 186, alt, ";"),
+            ("¿", "Slash", 191, alt_shift, "?"),
+            // AZERTY, Dvorak and German letters.
+            ("æ", "KeyQ", 65, alt, "a"),
+            ("ß", "Semicolon", 83, alt, "s"),
+            ("@", "KeyL", 76, alt, "l"),
+            // Not `q`: this position types `'` on Dvorak.
+            ("æ", "KeyQ", 222, alt, "æ"),
+            // An input method hides the key code, and synthetic events lack one.
+            ("dead", "KeyE", 229, alt, "e"),
+            ("µ", "KeyM", 0, alt, "m"),
+        ] {
+            let name = name_option_key(key.to_string(), code, key_code, modifiers, true);
+            assert_eq!(name, expected, "{key}");
+        }
+        // Elsewhere Alt leaves an ASCII key alone, as with AltGr.
+        for (key, code, key_code, modifiers, expected) in [
+            ("@", "KeyQ", 81, ctrl_alt, "@"),
+            ("/", "Digit7", 55, alt_shift, "/"),
+            ("ą", "KeyA", 65, ctrl_alt, "a"),
+            ("dead", "Digit2", 50, ctrl_alt, "2"),
+        ] {
+            let name = name_option_key(key.to_string(), code, key_code, modifiers, false);
+            assert_eq!(name, expected, "{key}");
+        }
     }
 
     #[test]
