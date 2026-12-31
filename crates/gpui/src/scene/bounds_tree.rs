@@ -31,6 +31,9 @@ const MAX_PAINT_ORDER_VISITS: usize = 8;
 /// Enough levels of a [`PaintOrderIndex`] for more bounds than fit in memory.
 const MAX_PAINT_ORDER_LEVELS: usize = 16;
 
+/// The distance between the orderings of effects that read the frame.
+const READER_STEP: u32 = 1 << 16;
+
 /// Maps between `f32` bits and integers ordered exactly like
 /// [`f32::total_cmp`]. The mapping is its own inverse.
 ///
@@ -119,6 +122,14 @@ pub(super) struct BoundsTree {
     frame_peak_search_stack: usize,
     insert_path_retention: BufferRetention,
     search_stack_retention: BufferRetention,
+}
+
+/// What decides the ordering of a backdrop effect besides the bounds below it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EffectOrder {
+    pub(super) reads_frame: bool,
+    /// The ordering of the last effect that has to run before this one, or zero.
+    pub(super) after: u32,
 }
 
 #[derive(Debug, Default)]
@@ -1097,10 +1108,34 @@ impl BoundsTree {
             return 1;
         }
         if self.max_leaf.is_some() {
-            self.insert_indexed(new_bounds, kind, max_shared_kind)
+            self.insert_indexed(new_bounds, kind, max_shared_kind, None)
         } else {
             self.insert_initial(new_bounds, kind, max_shared_kind)
         }
+    }
+
+    /// Inserts the bounds of a backdrop effect and returns its ordering.
+    ///
+    /// The ordering of an effect that reads the frame is a multiple of [`READER_STEP`], so
+    /// effects above the same number of others share one, and the renderer ends its pass once
+    /// for all of them. An effect that doesn't read the frame never shares their ordering.
+    pub(super) fn insert_effect(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        order: EffectOrder,
+    ) -> u32 {
+        if new_bounds.is_empty() {
+            return order.after.max(1);
+        }
+        if self.max_leaf.is_none() {
+            self.index_pending();
+        }
+        self.insert_indexed(
+            new_bounds,
+            PrimitiveKind::Custom,
+            PrimitiveKind::PolychromeSprite,
+            Some(order),
+        )
     }
 
     fn insert_initial(
@@ -1112,11 +1147,20 @@ impl BoundsTree {
         if self.defer(new_bounds, kind, max_shared_kind) {
             return 1;
         }
+        self.index_pending();
+        self.insert_indexed(new_bounds, kind, max_shared_kind, None)
+    }
+
+    fn index_pending(&mut self) {
         for index in 0..self.pending.len() {
-            self.insert_indexed(self.pending[index], self.pending_kind, self.pending_kind);
+            self.insert_indexed(
+                self.pending[index],
+                self.pending_kind,
+                self.pending_kind,
+                None,
+            );
         }
         self.clear_pending();
-        self.insert_indexed(new_bounds, kind, max_shared_kind)
     }
 
     fn defer(
@@ -1175,9 +1219,12 @@ impl BoundsTree {
         new_bounds: Bounds<ScaledPixels>,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
+        effect: Option<EffectOrder>,
     ) -> u32 {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
-        let last = self.history.find(&new_bounds, kind, max_shared_kind);
+        let last = self
+            .history
+            .find(&new_bounds, kind, max_shared_kind, effect);
         if let Some(last) = last
             && self.history.keeps_ordering(&new_bounds)
         {
@@ -1191,6 +1238,17 @@ impl BoundsTree {
                 max_key.ordering()
             }
             Some((max_key, _)) => max_key.ordering() + 1,
+        };
+        let ordering = match effect {
+            None => ordering,
+            Some(effect) if effect.reads_frame => {
+                let below = max_intersecting.map_or(0, |(max_key, _)| max_key.ordering());
+                (below / READER_STEP + 1)
+                    .max(effect.after.div_ceil(READER_STEP))
+                    .saturating_mul(READER_STEP)
+            }
+            Some(effect) if effect.after > 0 => ordering.max(effect.after + 1),
+            Some(_) => ordering,
         };
         let key = Key::new(ordering, kind);
 
@@ -1206,6 +1264,7 @@ impl BoundsTree {
             ordering,
             kind,
             max_shared_kind,
+            effect,
             is_covered,
         };
         if !self.history.push_searched(inserted, last) {

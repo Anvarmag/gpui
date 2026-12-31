@@ -3176,6 +3176,42 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn effects_above_unequal_stacks_share_a_pass() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let mut left = |scene: &mut Scene, width: f32| {
+            let area = [0., 0., width, 64.];
+            paint(scene, test_effects::inversion(area, SIZE), width);
+        };
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        left(&mut scene, 24.);
+        for color in [gpui::blue(), gpui::black(), gpui::red()] {
+            let above = quad(32., 0., 32., 64., color);
+            scene.insert_primitive(gpui::Underline {
+                order: 0,
+                wave_thickness: ScaledPixels(1.),
+                bounds: above.bounds,
+                content_mask: above.content_mask,
+                color,
+                thickness: ScaledPixels(1.),
+                wavy: false.into(),
+            });
+            scene.insert_primitive(above);
+        }
+        let right = test_effects::inversion([32., 0., 32., 64.], SIZE);
+        paint(&mut scene, right, 64.);
+        left(&mut scene, 8.);
+        scene.finish();
+        let image = render_counted(&mut renderer, &scene, 3)?;
+        let cyan = [255, 255, 0, 255];
+        assert_eq!(
+            [4, 16, 28, 48].map(|x| pixel(&image, x, 32)),
+            [RED, cyan, RED, cyan],
+        );
+        Ok(())
+    }
+
     fn scene_of(effect: BackdropEffect) -> Scene {
         let mut scene = Scene::default();
         scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));

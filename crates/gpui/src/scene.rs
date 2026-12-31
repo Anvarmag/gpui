@@ -29,15 +29,15 @@ pub use instance_buffer::{
 };
 pub use painted_frame::PaintedFrame;
 
-use bounds_tree::{BoundsTree, TargetReadIndex};
+use bounds_tree::{BoundsTree, EffectOrder, TargetReadIndex};
 use gpui_util::{canonical_float_bits, collections::FxHashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, BackdropEffect, Background, Bounds, Corners, Edges, Hsla, Path,
-    PathCurve, PathTile, Pixels, PlacedEffect, Point, ScaledPixels, TimedTransformation,
-    TransformationMatrix,
+    AtlasTextureId, AtlasTile, BackdropEffect, Background, Bounds, Corners, Edges, EffectBinding,
+    EffectContents, EffectImage, EffectStep, Hsla, Path, PathCurve, PathTile, Pixels, PlacedEffect,
+    Point, ScaledPixels, TimedTransformation, TransformationMatrix,
     buffer_retention::{
         BufferRetention, min_capacity_for, shrink_set, shrink_vec, shrink_vec_deque,
     },
@@ -235,6 +235,7 @@ pub struct Scene {
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
+    kept_images: KeptImages,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
     painted_native_views: PaintedNativeViews,
@@ -371,6 +372,7 @@ impl Scene {
             .clear(&mut self.retention.native_view_overflow);
 
         self.primitive_bounds.clear();
+        self.kept_images.0.clear();
 
         self.layer_stack.clear();
         shrink_vec(
@@ -828,12 +830,50 @@ impl Scene {
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
-        let order = self
-            .primitive_bounds
-            .insert(bounds, max_kind, max_shared_kind);
+        let order = if let [i] = indices {
+            self.insert_primitive_bounds(bounds, &primitives[*i])
+        } else {
+            self.primitive_bounds
+                .insert(bounds, max_kind, max_shared_kind)
+        };
         for &i in indices {
             self.push_staged_primitive(i, &primitives[i], order);
         }
+    }
+
+    #[inline]
+    fn insert_primitive_bounds(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        primitive: &Primitive,
+    ) -> DrawOrder {
+        if let Primitive::Custom(custom) = primitive {
+            return self.insert_custom_bounds(bounds, custom);
+        }
+        let kind = primitive.kind();
+        self.primitive_bounds
+            .insert(bounds, kind, kind.max_shared_kind())
+    }
+
+    fn insert_custom_bounds(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        custom: &PaintCustom,
+    ) -> DrawOrder {
+        let kind = PrimitiveKind::Custom;
+        let Some(placed) = custom.effect() else {
+            return self
+                .primitive_bounds
+                .insert(bounds, kind, kind.max_shared_kind());
+        };
+        let steps = &placed.effect.steps;
+        let after = self.kept_images.last_use(steps);
+        let reads_frame = steps.iter().any(EffectStep::reads_frame);
+        let order = self
+            .primitive_bounds
+            .insert_effect(bounds, EffectOrder { reads_frame, after });
+        self.kept_images.add(steps, order);
+        order
     }
 
     fn push_staged_primitive(&mut self, i: usize, primitive: &Primitive, order: DrawOrder) {
@@ -1004,11 +1044,8 @@ impl Scene {
                 PrimitiveKind::Custom,
             );
         } else {
-            custom.order = self.primitive_bounds.insert(
-                bounds_from_edges(left, top, right, bottom),
-                PrimitiveKind::Custom,
-                PrimitiveKind::Custom.max_shared_kind(),
-            );
+            custom.order =
+                self.insert_custom_bounds(bounds_from_edges(left, top, right, bottom), &custom);
             self.customs.push(custom);
         }
     }
@@ -1062,11 +1099,8 @@ impl Scene {
         } else if !self.layer_stack.is_empty() {
             self.stage_primitive(primitive, bounds_from_edges(left, top, right, bottom), kind);
         } else {
-            let order = self.primitive_bounds.insert(
-                bounds_from_edges(left, top, right, bottom),
-                kind,
-                kind.max_shared_kind(),
-            );
+            let order = self
+                .insert_primitive_bounds(bounds_from_edges(left, top, right, bottom), &primitive);
             self.push_primitive_owned(primitive, order);
         }
         true
@@ -1108,11 +1142,8 @@ impl Scene {
                 kind,
             );
         } else {
-            let order = self.primitive_bounds.insert(
-                bounds_from_edges(left, top, right, bottom),
-                kind,
-                kind.max_shared_kind(),
-            );
+            let order = self
+                .insert_primitive_bounds(bounds_from_edges(left, top, right, bottom), primitive);
             self.push_primitive(primitive, order);
         }
         true
@@ -1212,9 +1243,7 @@ impl Scene {
             self.layer_primitives.push(primitive);
             layer.primitives.end = self.layer_primitives.len();
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            let order = self.insert_primitive_bounds(clipped_bounds, &primitive);
             self.push_primitive(&primitive, order);
         }
         true
@@ -2255,6 +2284,60 @@ impl PrimitiveKind {
             | Self::Custom
             | Self::Surface
             | Self::NativeView) => kind,
+        }
+    }
+}
+
+/// When the effects of a frame touch each [`EffectContents::Kept`] image. An image can be
+/// shown away from where it was drawn, so the bounds of effects don't tell their order.
+#[derive(Default)]
+struct KeptImages(Vec<KeptImage>);
+
+struct KeptImage {
+    image: *const EffectImage,
+    written: DrawOrder,
+    used: DrawOrder,
+}
+
+impl KeptImages {
+    fn touched(steps: &[EffectStep]) -> impl Iterator<Item = (*const EffectImage, bool)> {
+        steps.iter().flat_map(|step| {
+            let written = step.kept_image().map(|image| (Rc::as_ptr(image), true));
+            let read = step.resources().iter().filter_map(|binding| match binding {
+                EffectBinding::Image(image) if matches!(image.contents, EffectContents::Kept) => {
+                    Some((Rc::as_ptr(image), false))
+                }
+                _ => None,
+            });
+            read.chain(written)
+        })
+    }
+
+    /// The order of the last effect that has to run before `steps`, or zero.
+    fn last_use(&self, steps: &[EffectStep]) -> DrawOrder {
+        Self::touched(steps)
+            .filter_map(|(image, writes)| {
+                let known = self.0.iter().find(|known| known.image == image)?;
+                Some(if writes { known.used } else { known.written })
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn add(&mut self, steps: &[EffectStep], order: DrawOrder) {
+        for (image, writes) in Self::touched(steps) {
+            let known = match self.0.iter_mut().find(|known| known.image == image) {
+                Some(known) => known,
+                None => self.0.push_mut(KeptImage {
+                    image,
+                    written: 0,
+                    used: 0,
+                }),
+            };
+            known.used = known.used.max(order);
+            if writes {
+                known.written = order;
+            }
         }
     }
 }
@@ -5864,6 +5947,35 @@ mod tests {
             effect.order,
             sprite.order
         );
+    }
+
+    #[test]
+    fn effects_that_share_a_kept_image_run_in_painting_order() {
+        use crate::effect::test_effects;
+        let size = [10, 10];
+        let kept = test_effects::kept_image(size);
+        let paint = |scene: &mut Scene, mut effect: BackdropEffect, x: f32| {
+            effect.bounds = square(x);
+            let clip = ContentMask { bounds: square(x) };
+            scene.insert_primitive(PaintCustom::backdrop_effect(Rc::new(effect), clip));
+        };
+        let reads = || test_effects::inversion([0., 0., 10., 10.], size);
+        let shows = || test_effects::image_over(kept.clone(), [0., 0., 10., 10.], size);
+        let mut scene = Scene::default();
+        paint(&mut scene, reads(), 0.);
+        paint(&mut scene, test_effects::keep(kept.clone()), 0.);
+        paint(&mut scene, shows(), 20.);
+        paint(&mut scene, reads(), 20.);
+        paint(&mut scene, shows(), 20.);
+        paint(&mut scene, test_effects::keep(kept.clone()), 40.);
+        paint(&mut scene, reads(), 60.);
+        let orders: Vec<_> = scene.customs.iter().map(|custom| custom.order).collect();
+        let [below, written, shown, over, shown_again, reused, alone] = orders[..] else {
+            panic!("{orders:?}");
+        };
+        assert!(below < written && written < shown && shown < over && over < shown_again);
+        assert!(shown_again <= reused);
+        assert_eq!(below, alone);
     }
 
     #[test]

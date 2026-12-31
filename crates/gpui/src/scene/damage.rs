@@ -4010,7 +4010,13 @@ mod tests {
             pool.begin_frame(8);
             let mut hits = Vec::new();
             let mut next_tex = 1u32;
-            for placed in scene.customs.iter().filter_map(PaintCustom::effect) {
+            let mut effects: Vec<_> = scene
+                .customs
+                .iter()
+                .filter_map(PaintCustom::effect)
+                .collect();
+            effects.sort_by_key(|placed| placed.effect.bounds.left());
+            for placed in effects {
                 if placed.effect.filter_end().is_none() {
                     continue;
                 }

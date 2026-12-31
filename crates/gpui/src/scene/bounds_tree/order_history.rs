@@ -1,6 +1,6 @@
 //! Keeps the orderings of bounds that a scene had in its last frame as well.
 
-use super::{BoundsTree, Key, NodeBounds, WinnerLocation};
+use super::{BoundsTree, EffectOrder, Key, NodeBounds, WinnerLocation};
 use crate::scene::PrimitiveKind;
 
 /// How many bounds the queries of a frame may look at, for each bounds in it, before the
@@ -21,6 +21,7 @@ pub(super) struct OrderedBounds {
     pub(super) ordering: u32,
     pub(super) kind: PrimitiveKind,
     pub(super) max_shared_kind: PrimitiveKind,
+    pub(super) effect: Option<EffectOrder>,
     /// Whether an earlier bounds with a key at least as great contains this one. Any query
     /// that intersects this one also intersects the other, so this one decides nothing.
     pub(super) is_covered: bool,
@@ -37,11 +38,13 @@ impl OrderedBounds {
         bounds: &NodeBounds,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
+        effect: Option<EffectOrder>,
     ) -> bool {
         let edges = |bounds: &NodeBounds| [bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y];
         edges(&self.bounds) == edges(bounds)
             && self.kind == kind
             && self.max_shared_kind == max_shared_kind
+            && self.effect == effect
     }
 }
 
@@ -95,13 +98,14 @@ impl OrderHistory {
         bounds: &NodeBounds,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
+        effect: Option<EffectOrder>,
     ) -> Option<OrderedBounds> {
         let expected = self.last_frame.get(self.next)?;
-        if self.missed == 0 && expected.is_same(bounds, kind, max_shared_kind) {
+        if self.missed == 0 && expected.is_same(bounds, kind, max_shared_kind, effect) {
             self.next += 1;
             return Some(*expected);
         }
-        self.find_moved(bounds, kind, max_shared_kind)
+        self.find_moved(bounds, kind, max_shared_kind, effect)
     }
 
     #[cold]
@@ -111,6 +115,7 @@ impl OrderHistory {
         bounds: &NodeBounds,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
+        effect: Option<EffectOrder>,
     ) -> Option<OrderedBounds> {
         // Bounds were added before the next one, or removed, or others took their place.
         // The longer nothing is found, the less it is worth to look at every bounds.
@@ -123,7 +128,7 @@ impl OrderHistory {
         let Some(found) = std::iter::once(self.next)
             .chain(start..start + reach)
             .take_while(|index| *index < self.last_frame.len())
-            .find(|index| self.last_frame[*index].is_same(bounds, kind, max_shared_kind))
+            .find(|index| self.last_frame[*index].is_same(bounds, kind, max_shared_kind, effect))
         else {
             self.missed += 1;
             return None;
@@ -134,7 +139,7 @@ impl OrderHistory {
         let mut removed = &self.last_frame[self.next..found];
         // Leave out what was the same but wasn't looked for.
         while let ([other_added @ .., new], [other_removed @ .., old]) = (added, removed)
-            && old.is_same(&new.bounds, new.kind, new.max_shared_kind)
+            && old.is_same(&new.bounds, new.kind, new.max_shared_kind, new.effect)
             && old.ordering == new.ordering
         {
             (added, removed) = (other_added, other_removed);
